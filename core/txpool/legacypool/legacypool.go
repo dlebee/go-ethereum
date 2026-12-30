@@ -558,6 +558,17 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 			}
 			return nil
 		},
+		ExistingFees: func(addr common.Address, except uint64) *big.Int {
+			fees := new(big.Int)
+			if list := pool.pending[addr]; list != nil {
+				for _, tx := range list.Flatten() {
+					if tx.Nonce() != except {
+						fees.Add(fees, txpool.Fees(tx))
+					}
+				}
+			}
+			return fees
+		},
 	}
 	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
 		return err
@@ -1376,8 +1387,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 // future queue to the set of pending transactions. During this process, all
 // invalidated transactions (low nonce, low balance) are deleted.
 func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.Transaction {
-	gasLimit := pool.currentHead.Load().GasLimit
-	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces)
+	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, pool.currentHead.Load(), pool.currentState, pool.pendingNonces)
 
 	// promote all promotable transactions
 	promoted := make([]*types.Transaction, 0, len(promotable))
@@ -1509,14 +1519,15 @@ func (pool *LegacyPool) truncateQueue() {
 // to trigger a re-heap is this function
 func (pool *LegacyPool) demoteUnexecutables() {
 	// Iterate over all accounts and demote any non-executable transactions
-	gasLimit := pool.currentHead.Load().GasLimit
+	head := pool.currentHead.Load()
+	gasLimit := head.GasLimit
 	for addr, list := range pool.pending {
 		nonce := pool.currentState.GetNonce(addr)
 
 		// Drop all transactions that are deemed too old (low nonce), and all of
 		// them if the sender can no longer send transactions
 		olds := list.Forward(nonce)
-		if !txpool.IsEOA(pool.currentState, addr) {
+		if !txpool.CanSend(pool.currentState, addr) {
 			olds = append(olds, list.Cap(0)...)
 		}
 		for _, tx := range olds {
@@ -1526,6 +1537,10 @@ func (pool *LegacyPool) demoteUnexecutables() {
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), gasLimit)
+		if limit := txpool.MaxFees(pool.currentState, addr, head.Time); limit != nil {
+			overLimit, after := list.FilterFees(limit)
+			drops, invalids = append(drops, overLimit...), append(invalids, after...)
+		}
 		for _, tx := range drops {
 			hash := tx.Hash()
 			pool.all.Remove(hash)

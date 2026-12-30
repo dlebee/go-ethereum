@@ -35,6 +35,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/accountsecurity"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -970,6 +971,22 @@ func (p *BlobPool) trackTransaction(meta *blobTxMeta, sender common.Address) err
 	return nil
 }
 
+// pooledFees returns the most the transactions can cost their sender besides the
+// value, optionally without the one with the given nonce.
+func pooledFees(txs []*blobTxMeta, except *uint64) *big.Int {
+	fees := new(big.Int)
+	for _, tx := range txs {
+		if except != nil && tx.nonce == *except {
+			continue
+		}
+		exec := new(big.Int).SetUint64(tx.execGas)
+		fees.Add(fees, exec.Mul(exec, tx.execFeeCap.ToBig()))
+		blob := new(big.Int).SetUint64(tx.blobGas)
+		fees.Add(fees, blob.Mul(blob, tx.blobFeeCap.ToBig()))
+	}
+	return fees
+}
+
 // recheck verifies the pool's content for a specific account and drops anything
 // that does not fit anymore (dangling or filled nonce, overdraft).
 func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint64) {
@@ -994,7 +1011,7 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 		gapped = txs[0].nonce > next
 		filled = txs[len(txs)-1].nonce < next
 	)
-	if gapped || filled || !txpool.IsEOA(p.state, addr) {
+	if gapped || filled || !txpool.CanSend(p.state, addr) {
 		var (
 			ids    []uint64
 			nonces []uint64
@@ -1146,15 +1163,22 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 	var (
 		balance = p.state.GetBalance(addr)
 		spent   = p.spent[addr]
+		maxFees = txpool.MaxFees(p.state, addr, p.head.Load().Time)
 	)
-	if spent.Cmp(balance) > 0 {
+	overdrawn := func() bool {
+		if len(txs) == 0 {
+			return false
+		}
+		return p.spent[addr].Cmp(balance) > 0 || (maxFees != nil && pooledFees(txs, nil).Cmp(maxFees.ToBig()) > 0)
+	}
+	if overdrawn() {
 		// Evict the highest nonce transactions until the pending set falls under
 		// the account's available balance
 		var (
 			ids    []uint64
 			nonces []uint64
 		)
-		for p.spent[addr].Cmp(balance) > 0 {
+		for overdrawn() {
 			last := txs[len(txs)-1]
 			txs[len(txs)-1] = nil
 			txs = txs[:len(txs)-1]
@@ -1482,7 +1506,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+		if !markSenderChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
 			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
@@ -1506,7 +1530,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+		if !markSenderChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
 			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
@@ -1537,7 +1561,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 	// not send a transaction. Check pending senders against the new head state.
 	if missingAccessList {
 		for addr := range p.index {
-			if _, scheduled := rechecks[addr]; !scheduled && !txpool.IsEOA(p.state, addr) {
+			if _, scheduled := rechecks[addr]; !scheduled && !txpool.CanSend(p.state, addr) {
 				rechecks[addr] = struct{}{}
 			}
 		}
@@ -1545,9 +1569,9 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 	return rechecks, reinject, inclusions
 }
 
-// markCodeChanges adds the accounts whose code the block changed to the ones to
-// recheck. It returns whether the block access list was available.
-func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) bool {
+// markSenderChanges adds the accounts whose code or spending limit the block
+// changed to the ones to recheck. It returns whether the block access list was available.
+func markSenderChanges(block *types.Block, accounts map[common.Address]struct{}) bool {
 	al := block.AccessList()
 	if al == nil {
 		return false
@@ -1555,6 +1579,13 @@ func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) b
 	for _, account := range *al {
 		if len(account.CodeChanges) > 0 {
 			accounts[account.Address] = struct{}{}
+		}
+		if account.Address == accountsecurity.Address {
+			for _, change := range account.StorageChanges {
+				if addr, ok := accountsecurity.HeaderOwner(change.Slot.Bytes32()); ok {
+					accounts[addr] = struct{}{}
+				}
+			}
 		}
 	}
 	return true
@@ -1771,6 +1802,9 @@ func (p *BlobPool) validateTx(tx *types.Transaction) error {
 				return p.index[addr][int(nonce-next)].costCap.ToBig()
 			}
 			return nil
+		},
+		ExistingFees: func(addr common.Address, except uint64) *big.Int {
+			return pooledFees(p.index[addr], &except)
 		},
 	}
 	if err := txpool.ValidateTransactionWithState(tx, p.signer, stateOpts); err != nil {
@@ -2261,7 +2295,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable 
 // nonce gap is filled. It evicts the buffer if the sender can no longer send.
 func (p *BlobPool) promoteGapped(from common.Address) (announcable []*types.Transaction) {
 	if gtxs, ok := p.gapped[from]; ok && len(gtxs) > 0 {
-		if !txpool.IsEOA(p.state, from) {
+		if !txpool.CanSend(p.state, from) {
 			for _, gtx := range gtxs {
 				delete(p.gappedSource, gtx.Tx.Hash())
 			}

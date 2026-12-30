@@ -483,10 +483,24 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 	l.gascap = gasLimit
 
 	// Filter out all the transactions above the account's funds
-	removed := l.txs.Filter(func(tx *types.Transaction) bool {
+	return l.drop(func(tx *types.Transaction) bool {
 		return tx.Gas() > gasLimit || tx.Cost().Cmp(costLimit.ToBig()) > 0
 	})
+}
 
+// FilterFees removes all transactions with higher fees than the limit, like
+// Filter does for the cost.
+func (l *list) FilterFees(limit *uint256.Int) (types.Transactions, types.Transactions) {
+	defer l.resized(l.Len())
+	return l.drop(func(tx *types.Transaction) bool {
+		return txpool.Fees(tx).Cmp(limit.ToBig()) > 0
+	})
+}
+
+// drop removes the transactions matching the filter and, in strict mode, any
+// transaction invalidated by that. The caller has to account for the new size.
+func (l *list) drop(filter func(*types.Transaction) bool) (types.Transactions, types.Transactions) {
+	removed := l.txs.Filter(filter)
 	if len(removed) == 0 {
 		return nil, nil
 	}

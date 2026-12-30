@@ -705,8 +705,12 @@ func withLimitGas(inner gasFunc, minGas uint64, outflow func(evm *EVM, contract 
 		if !access(header) {
 			return GasCosts{}, ErrOutOfGas
 		}
-		if h.Pending && !access(accountsecurity.PendingSlot(self)) {
-			return GasCosts{}, ErrOutOfGas
+		if h.Pending {
+			if !access(accountsecurity.PendingSlot(self)) {
+				return GasCosts{}, ErrOutOfGas
+			}
+			// Nothing is recorded anymore once a scheduled removal is effective.
+			h = accountsecurity.Load(evm.StateDB, self, evm.Context.Time)
 		}
 		if h.Limited && !h.Compromised && current == original && !charge(params.StorageWriteAmsterdam) {
 			return GasCosts{}, ErrOutOfGas

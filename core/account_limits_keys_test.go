@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
@@ -277,5 +278,25 @@ func TestLimitNeedsSettledRoles(t *testing.T) {
 		e.fails(victimKey, limit(e), vm.ErrExecutionReverted)
 		e.ok(victimKey, e.system(sig, current))
 		e.ok(victimKey, limit(e))
+	}
+}
+
+// TestMaturedRemovalGas checks that outflows no longer pay for an update of the
+// spending record once a removal of the limit is effective, only for the reads.
+func TestMaturedRemovalGas(t *testing.T) {
+	gas := func(removed bool) uint64 {
+		e := newLimEnv(t)
+		if removed {
+			e.setLimit(1000, limDay)
+			e.ok(victimKey, e.system("removeSpendingLimit()"))
+			e.now += accountsecurity.Delay
+		}
+		e.delegate(limCaller)
+		tx := limTx{to: &victim, data: arg(savior, ether(1))}
+		e.ok(thiefKey, tx)
+		return e.ok(thiefKey, tx).UsedGas
+	}
+	if have, want := gas(true)-gas(false), uint64(2*params.ColdStorageAccessAmsterdam); have != want {
+		t.Errorf("have %d additional gas, want %d", have, want)
 	}
 }

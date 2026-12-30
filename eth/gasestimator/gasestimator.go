@@ -23,6 +23,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/accountsecurity"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -82,7 +83,7 @@ func Estimate(ctx context.Context, call *core.Message, opts *Options, gasCap uin
 	if feeCap.BitLen() != 0 {
 		balance := opts.State.GetBalance(call.From).Clone()
 
-		available := balance
+		available, fees := balance, new(uint256.Int)
 		if call.Value != nil {
 			if call.Value.Cmp(available) >= 0 {
 				return 0, nil, core.ErrInsufficientFundsForTransfer
@@ -98,6 +99,22 @@ func Estimate(ctx context.Context, call *core.Message, opts *Options, gasCap uin
 				return 0, nil, core.ErrInsufficientFunds
 			}
 			available.Sub(available, blobBalanceUsage)
+			fees.Set(blobBalanceUsage)
+		}
+		// Fees and value also have to fit the spending limit of the account, if any
+		if opts.Config.IsAccountLimits(opts.Header.Number, opts.Header.Time) {
+			if limit := accountsecurity.Load(opts.State, call.From, opts.Header.Time); limit.Restricted() {
+				left, spent := limit.Available(), fees.Clone()
+				if call.Value != nil && (call.To == nil || *call.To != call.From) {
+					spent.Add(spent, call.Value) // below twice the balance
+				}
+				if spent.Cmp(left) >= 0 {
+					return 0, nil, core.ErrSpendingLimit
+				}
+				if left.Sub(left, spent); left.Lt(available) {
+					available = left
+				}
+			}
 		}
 		allowance := new(uint256.Int).Div(available, feeCap)
 

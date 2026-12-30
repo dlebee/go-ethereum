@@ -81,6 +81,12 @@ func slot(addr common.Address, field byte) (key common.Hash) {
 // HeaderSlot returns the only slot enforcement has to read for most accounts.
 func HeaderSlot(addr common.Address) common.Hash { return slot(addr, fieldHeader) }
 
+// HeaderOwner returns the account a slot is the header of, if it is one.
+func HeaderOwner(key common.Hash) (common.Address, bool) {
+	addr := common.BytesToAddress(key[:20])
+	return addr, key == HeaderSlot(addr)
+}
+
 // PendingSlot returns the slot of a scheduled limit change.
 func PendingSlot(addr common.Address) common.Hash { return slot(addr, fieldPending) }
 

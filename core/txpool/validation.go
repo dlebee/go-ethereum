@@ -229,6 +229,32 @@ func IsEOA(statedb *state.StateDB, addr common.Address) bool {
 	return len(code) == 0 || types.IsEIP7702Delegation(code)
 }
 
+// CanSend reports whether any transaction of addr can be valid at all. Besides
+// being an EOA, the account must not have been declared compromised, which is
+// permanent. The flag can only be set once account spending limits are active.
+func CanSend(statedb *state.StateDB, addr common.Address) bool {
+	if !IsEOA(statedb, addr) {
+		return false
+	}
+	header := accountsecurity.DecodeHeader(statedb.GetState(accountsecurity.Address, accountsecurity.HeaderSlot(addr)))
+	return !header.Compromised
+}
+
+// MaxFees returns how much the spending limit of addr allows it to spend on fees
+// at the given time, or nil if it has none.
+func MaxFees(statedb *state.StateDB, addr common.Address, time uint64) *uint256.Int {
+	header := accountsecurity.Load(statedb, addr, time)
+	if !header.Restricted() {
+		return nil
+	}
+	return header.Available()
+}
+
+// Fees returns the most a transaction can cost its sender besides the value.
+func Fees(tx *types.Transaction) *big.Int {
+	return new(big.Int).Sub(tx.Cost(), tx.Value())
+}
+
 // ValidationOptionsWithState define certain differences between stateful transaction
 // validation across the different pools without having to duplicate those checks.
 type ValidationOptionsWithState struct {
@@ -257,6 +283,11 @@ type ValidationOptionsWithState struct {
 	// ExistingCost is a mandatory callback to retrieve an already pooled
 	// transaction's cost with the given nonce to check for overdrafts.
 	ExistingCost func(addr common.Address, nonce uint64) *big.Int
+
+	// ExistingFees is an optional callback to retrieve the cumulative fees of the
+	// already pooled transactions, except for the one with the given nonce. It is
+	// only called for senders with a spending limit.
+	ExistingFees func(addr common.Address, except uint64) *big.Int
 }
 
 // ValidateTransactionWithState is a helper method to check whether a transaction
@@ -296,14 +327,27 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	if balance.Cmp(cost) < 0 {
 		return fmt.Errorf("%w: balance %v, tx cost %v, overshot %v", core.ErrInsufficientFunds, balance, cost, new(big.Int).Sub(cost, balance))
 	}
-	// Ensure the fee fits the sender's spending limit. This is one storage slot
-	// (two while a change is scheduled) at a position fixed by the sender, and only
-	// the sender can lower the allowance. Time passing just increases it.
+	// Ensure the fees fit the sender's spending limit, together with those of its
+	// other transactions. This is one storage slot (two while a change is scheduled)
+	// at a position fixed by the sender. The allowance is only lowered by the sender,
+	// or once and for all by a declaration that the account is compromised.
 	if opts.Config != nil && opts.Head != nil && opts.Config.IsAccountLimits(opts.Head.Number, opts.Head.Time) {
-		if header := accountsecurity.Load(opts.State, from, opts.Head.Time); header.Restricted() {
-			fee, have := new(big.Int).Sub(cost, tx.Value()), header.Available().ToBig()
-			if fee.Cmp(have) > 0 {
-				return fmt.Errorf("%w: available %v, tx fee %v", core.ErrSpendingLimit, have, fee)
+		if have := MaxFees(opts.State, from, opts.Head.Time); have != nil {
+			fees := Fees(tx)
+			if opts.ExistingFees != nil {
+				fees.Add(fees, opts.ExistingFees(from, tx.Nonce()))
+			}
+			if fees.Cmp(have.ToBig()) > 0 {
+				return fmt.Errorf("%w: available %v, pooled fees with tx %v", core.ErrSpendingLimit, have, fees)
+			}
+			// Limited senders pay for the update of their spending record
+			rules := opts.Config.Rules(opts.Head.Number, opts.Head.Difficulty.Sign() == 0, opts.Head.Time)
+			intrinsic, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), uint256.MustFromBig(tx.Value()), rules)
+			if err != nil {
+				return err
+			}
+			if want := intrinsic + params.LimitedSenderGas; tx.Gas() < want {
+				return fmt.Errorf("%w: have %d, want %d", core.ErrIntrinsicGas, tx.Gas(), want)
 			}
 		}
 	}
