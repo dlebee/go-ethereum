@@ -236,6 +236,11 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 	if value != nil && !value.IsZero() {
 		return nil, securityRevert("not payable")
 	}
+	// Without its code, the account would be removed as empty, and its storage
+	// with it. Calls must not appear to succeed then.
+	if c.evm.StateDB.GetCodeSize(accountsecurity.Address) == 0 {
+		return nil, securityRevert("system contract not deployed")
+	}
 	if len(input) < 4 {
 		return nil, securityRevert("unknown function")
 	}
@@ -386,16 +391,18 @@ func (c *securityCall) setRole(r securityRole) error {
 	if err != nil {
 		return err
 	}
-	// Many contracts holding ether for others make calls chosen by their users, so
-	// a call doesn't show that a contract agrees. It can only opt in while it is
-	// created, when it has no code yet. An account with a key can do so at any time.
-	// Accounts which disabled it are excluded, as some never had one (EIP-7851).
-	if active == (common.Address{}) && !scheduled.Present {
+	// A call in the name of an account doesn't show that its owner agrees. Many
+	// contracts holding ether for others make calls chosen by their users, and so
+	// does the code of delegated accounts for session keys. An account therefore
+	// only opts in with a transaction of its own to this contract, which needs its
+	// key, or while it is created, when it has no code yet. Accounts which disabled
+	// their key are excluded, as some never had one (EIP-7851).
+	if active == (common.Address{}) && !scheduled.Present && !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
 		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
 			return err
 		}
-		if code := c.evm.StateDB.GetCode(c.caller); len(code) != 0 && !types.IsEIP7702Delegation(code) {
-			return securityRevert("contract did not opt in when created")
+		if c.evm.StateDB.GetCodeSize(c.caller) != 0 || !c.evm.StateDB.IsNewContract(c.caller) {
+			return securityRevert("opt in by a transaction of the account or at creation")
 		}
 	}
 	// Naming the active address again cancels a scheduled replacement.

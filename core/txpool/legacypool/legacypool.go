@@ -1540,6 +1540,16 @@ func (pool *LegacyPool) demoteUnexecutables() {
 		if limit := txpool.MaxFees(pool.currentState, addr, head.Time); limit != nil {
 			overLimit, after := list.FilterFees(limit)
 			drops, invalids = append(drops, overLimit...), append(invalids, after...)
+
+			// The rest has to fit together as well, in the order of inclusion
+			fits, fees := 0, new(big.Int)
+			for _, tx := range list.Flatten() {
+				if fees.Add(fees, txpool.Fees(tx)).Cmp(limit.ToBig()) > 0 {
+					break
+				}
+				fits++
+			}
+			drops = append(drops, list.Cap(fits)...)
 		}
 		for _, tx := range drops {
 			hash := tx.Hash()

@@ -300,3 +300,51 @@ func TestMaturedRemovalGas(t *testing.T) {
 		t.Errorf("have %d additional gas, want %d", have, want)
 	}
 }
+
+// TestDelegatedAccountOptsInByTransaction covers wallet code that makes calls
+// chosen by somebody else, such as the holder of a session key. Such a call must
+// not register the first savior or guardian. Only a transaction of the account
+// to the system contract can, which needs its key.
+func TestDelegatedAccountOptsInByTransaction(t *testing.T) {
+	// The wallet calls (address to, uint256 value, bytes data) for anyone.
+	p := program.New().Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(64).Push(0).Op(vm.CALLDATACOPY)
+	p.Push(0).Push(0).Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(0).Push(32).Op(vm.CALLDATALOAD).Push(0).Op(vm.CALLDATALOAD, vm.GAS, vm.CALL, vm.ISZERO)
+	p.Push(p.Size()+4).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Push(0).Push(0).Op(vm.REVERT)
+
+	e, wallet := newLimEnv(t), common.HexToAddress("0xc0de11")
+	e.db.SetCode(wallet, p.Bytes(), 0)
+	for _, slot := range []common.Hash{accountsecurity.SaviorSlot(victim), accountsecurity.GuardianSlot(victim)} {
+		e.db.SetState(limSystem, slot, common.Hash{})
+	}
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+	e.delegate(wallet)
+
+	via := func(sig string, args ...any) limTx {
+		return limTx{to: &victim, data: append(arg(limSystem, 0), pack(sig, args...)...)}
+	}
+	roles := []string{"setCompromisedSavior(address)", "setGuardian(address)"}
+	for _, sig := range roles {
+		// Neither a stranger nor the account itself gets through the wallet code
+		for _, key := range []*ecdsa.PrivateKey{thiefKey, victimKey} {
+			e.fails(key, via(sig, thief), vm.ErrExecutionReverted)
+		}
+		e.ok(victimKey, e.system(sig, savior))
+	}
+	// Once opted in, the account acts through its code as before
+	e.now += accountsecurity.Delay
+	e.ok(thiefKey, via("setSpendingLimit(uint256,uint64)", ether(1), limDay))
+	for _, sig := range roles {
+		e.ok(thiefKey, via(sig, thief))
+	}
+	e.ok(saviorKey, e.system("declareCompromisedFor(address)", victim))
+}
+
+// TestMissingSystemContract checks that calls don't appear to succeed on a chain
+// that activated the limits without deploying the system contract.
+func TestMissingSystemContract(t *testing.T) {
+	alloc := limAlloc()
+	delete(alloc, limSystem)
+	e := &limEnv{t: t, cfg: limConfig(), db: mkCommittedState(t, alloc), now: limStart}
+	e.fails(victimKey, e.system("setCompromisedSavior(address)", savior), vm.ErrExecutionReverted)
+	e.fails(victimKey, e.system("isCompromised(address)", victim), vm.ErrExecutionReverted)
+}

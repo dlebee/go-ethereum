@@ -1557,6 +1557,15 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			}
 		}
 	}
+	// A scheduled change of a limit takes effect without any transaction, and
+	// can lower the allowance.
+	if config.IsAccountLimits(newHead.Number, newHead.Time) {
+		for addr := range p.index {
+			if accountsecurity.DecodeHeader(p.state.GetState(accountsecurity.Address, accountsecurity.HeaderSlot(addr))).Pending {
+				rechecks[addr] = struct{}{}
+			}
+		}
+	}
 	// A block without an access list can still disable an account that did
 	// not send a transaction. Check pending senders against the new head state.
 	if missingAccessList {

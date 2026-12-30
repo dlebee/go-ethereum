@@ -78,6 +78,10 @@ func TestAccountLimits(t *testing.T) {
 	add(2, gas, 2, core.ErrSpendingLimit) // replacement
 	check(3, 0)
 
+	// What the allowance no longer covers together is dropped
+	update(func() { header.Spent.SetUint64(gas) })
+	check(2, 0)
+
 	// Once spent, the remaining transactions can't be included
 	update(func() { header.Spent.SetUint64(2*gas + 1) })
 	check(0, 0)
