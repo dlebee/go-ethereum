@@ -851,9 +851,10 @@ func TestLimitSmartAccount(t *testing.T) {
 	}
 	system := func(sig string, args ...any) limTx { return exec(limSystem, new(big.Int), pack(sig, args...)) }
 
-	e.ok(thiefKey, system("setCompromisedSavior(address)", savior))
-	e.ok(thiefKey, system("setGuardian(address)", guardian))
-	e.now += accountsecurity.Delay
+	// It opted in when it was created, see TestContractOptsInWhenCreated.
+	e.db.SetState(limSystem, accountsecurity.SaviorSlot(wallet), common.BytesToHash(savior[:]))
+	e.db.SetState(limSystem, accountsecurity.GuardianSlot(wallet), common.BytesToHash(guardian[:]))
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
 	e.ok(thiefKey, system("setSpendingLimit(uint256,uint64)", ether(1000), limDay))
 	if e.header().Limited {
 		t.Fatal("limit applied to another account")

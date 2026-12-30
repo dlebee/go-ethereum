@@ -207,3 +207,75 @@ func TestDeclareFollowsEcrecover(t *testing.T) {
 	e.fails(thiefKey, tx, vm.ErrExecutionReverted)
 	e.ok(thiefKey, e.signedDeclaration(victimKey))
 }
+
+// TestContractsCannotBeOptedIn covers contracts which make calls chosen by their
+// users while holding ether, such as the bridges of rollups. A stranger must not be
+// able to register a savior for them.
+func TestContractsCannotBeOptedIn(t *testing.T) {
+	// The bridge calls (address to, uint256 value, bytes data) for anyone.
+	p := program.New().Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(64).Push(0).Op(vm.CALLDATACOPY)
+	p.Push(0).Push(0).Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(0).Push(32).Op(vm.CALLDATALOAD).Push(0).Op(vm.CALLDATALOAD, vm.GAS, vm.CALL, vm.ISZERO)
+	p.Push(p.Size()+4).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Push(0).Push(0).Op(vm.REVERT)
+
+	e, bridge := newLimEnv(t), common.HexToAddress("0xb41d9e")
+	e.db.SetCode(bridge, p.Bytes(), 0)
+	e.db.AddBalance(bridge, uint256.MustFromBig(ether(100_000)), 0)
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+
+	call := func(sig string, args ...any) limTx {
+		return limTx{to: &bridge, data: append(arg(limSystem, 0), pack(sig, args...)...)}
+	}
+	for _, sig := range []string{"setCompromisedSavior(address)", "setGuardian(address)"} {
+		if res, err := e.try(thiefKey, call(sig, thief)); err != nil || res.Err == nil {
+			t.Errorf("a stranger called %s for a contract", sig)
+		}
+	}
+	e.now += accountsecurity.Delay
+	if res, _ := e.try(thiefKey, call("declareCompromised()")); res.Err == nil {
+		t.Error("a stranger declared a contract compromised")
+	}
+	if res, _ := e.try(thiefKey, e.system("saviorSweep(address,address,uint256)", bridge, thief, ether(100_000))); res.Err == nil {
+		t.Error("a stranger took the ether of a contract")
+	}
+}
+
+// TestContractOptsInWhenCreated checks that a contract can register its savior and
+// guardian from its constructor, and change them later.
+func TestContractOptsInWhenCreated(t *testing.T) {
+	e := newLimEnv(t)
+	init := program.New()
+	for _, data := range [][]byte{pack("setCompromisedSavior(address)", savior), pack("setGuardian(address)", guardian)} {
+		init.Mstore(data, 0).Push(0).Push(0).Push(len(data)).Push(0).Push(0).Push(limSystem).Op(vm.GAS, vm.CALL, vm.POP)
+	}
+	// The deployed code calls the system contract with its calldata.
+	code := program.New().Op(vm.CALLDATASIZE).Push(0).Push(0).Op(vm.CALLDATACOPY)
+	code.Push(0).Push(0).Op(vm.CALLDATASIZE).Push(0).Push(0).Push(limSystem).Op(vm.GAS, vm.CALL)
+	code.Push(code.Size()+6).Op(vm.JUMPI).Push0().Op(vm.DUP1, vm.REVERT, vm.JUMPDEST)
+	if n := bytes.LastIndexByte(code.Bytes(), byte(vm.JUMPDEST)); int(code.Bytes()[n-5]) != n {
+		t.Fatalf("jump target %d, want %d", code.Bytes()[n-5], n)
+	}
+	init.ReturnViaCodeCopy(code.Bytes())
+	wallet := crypto.CreateAddress(thief, e.db.GetNonce(thief))
+	e.ok(thiefKey, limTx{data: init.Bytes()})
+
+	via := func(sig string, args ...any) limTx { return limTx{to: &wallet, data: pack(sig, args...)} }
+	limit := via("setSpendingLimit(uint256,uint64)", ether(1), limDay)
+	e.fails(thiefKey, limit, vm.ErrExecutionReverted)
+	e.now += accountsecurity.Delay
+	e.ok(thiefKey, limit)
+	e.ok(thiefKey, via("setGuardian(address)", safe))
+	e.ok(guardianKey, e.system("declareCompromisedFor(address)", wallet))
+}
+
+// TestLimitNeedsSettledRoles checks that an owner setting a limit learns about a
+// thief who has already scheduled a savior or guardian.
+func TestLimitNeedsSettledRoles(t *testing.T) {
+	limit := func(e *limEnv) limTx { return e.system("setSpendingLimit(uint256,uint64)", ether(1000), limDay) }
+	for sig, current := range map[string]common.Address{"setCompromisedSavior(address)": savior, "setGuardian(address)": guardian} {
+		e := newLimEnv(t)
+		e.ok(victimKey, e.system(sig, thief))
+		e.fails(victimKey, limit(e), vm.ErrExecutionReverted)
+		e.ok(victimKey, e.system(sig, current))
+		e.ok(victimKey, limit(e))
+	}
+}

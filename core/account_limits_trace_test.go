@@ -42,12 +42,12 @@ type limStep struct {
 	Valid  bool   `json:"valid"`
 	Ok     bool   `json:"ok"`
 
-	Slots [4]common.Hash `json:"slots"`
+	Slots [6]common.Hash `json:"slots"`
 }
 
 type limTrace struct {
 	Self  common.Address `json:"self"`
-	Slots [4]common.Hash `json:"slots"`
+	Slots [6]common.Hash `json:"slots"`
 	Steps []limStep      `json:"steps"`
 }
 
@@ -63,8 +63,8 @@ func TestLimitTraces(t *testing.T) {
 	var (
 		traces []limTrace
 		hex    = func(v *big.Int) string { return "0x" + v.Text(16) }
-		slots  = func(e *limEnv) (out [4]common.Hash) {
-			for i, key := range []common.Hash{accountsecurity.HeaderSlot(victim), accountsecurity.PendingSlot(victim), accountsecurity.SaviorSlot(victim), accountsecurity.NextSaviorSlot(victim)} {
+		slots  = func(e *limEnv) (out [6]common.Hash) {
+			for i, key := range []common.Hash{accountsecurity.HeaderSlot(victim), accountsecurity.PendingSlot(victim), accountsecurity.SaviorSlot(victim), accountsecurity.NextSaviorSlot(victim), accountsecurity.GuardianSlot(victim), accountsecurity.NextGuardianSlot(victim)} {
 				out[i] = e.db.GetState(limSystem, key)
 			}
 			return out
@@ -75,6 +75,9 @@ func TestLimitTraces(t *testing.T) {
 		e := newLimEnv(t)
 		if seed%4 == 0 {
 			e = newBareLimEnv(t)
+		}
+		if seed%4 < 2 {
+			e.db.SetState(limSystem, accountsecurity.GuardianSlot(victim), common.Hash{})
 		}
 		e.delegate(limCaller)
 		// The model has no balances, so never let this one be what stops a transfer.
@@ -118,6 +121,8 @@ func TestLimitTraces(t *testing.T) {
 				due = p.EffectiveAt
 			} else if p := accountsecurity.DecodePendingSavior(slots(e)[3]); p.EffectiveAt > e.now {
 				due = p.EffectiveAt
+			} else if p := accountsecurity.DecodePendingSavior(slots(e)[5]); p.EffectiveAt > e.now {
+				due = p.EffectiveAt
 			}
 			switch rng.Intn(6) {
 			case 0:
@@ -133,7 +138,7 @@ func TestLimitTraces(t *testing.T) {
 				tx   limTx
 				tip  = []int64{0, 0, 0, 1, 20}[rng.Intn(5)]
 			)
-			switch op := rng.Intn(24); {
+			switch op := rng.Intn(29); {
 			case op < 6:
 				v := amount()
 				step.Op, step.A, tx = "transfer", hex(v), limTx{to: &safe, value: v}
@@ -153,6 +158,16 @@ func TestLimitTraces(t *testing.T) {
 				step.Op, tx = "declare", e.system("declareCompromised()")
 			case op == 22 && i > 15:
 				step.Op, key, tx = "declare", thiefKey, e.signedDeclaration(victimKey)
+			case op >= 24 && op < 28:
+				to := []common.Address{guardian, guardian, thief, {}, {}, victim}[rng.Intn(6)]
+				step.Op, step.A, tx = "set_guardian", hex(to.Big()), e.system("setGuardian(address)", to)
+			case op == 28 && i > 10:
+				caller := guardian
+				key = guardianKey
+				if rng.Intn(2) == 0 {
+					key, caller = thiefKey, thief
+				}
+				step.Op, step.Caller, tx = "declare_for", hex(caller.Big()), e.system("declareCompromisedFor(address)", victim)
 			default:
 				caller := savior
 				key = saviorKey

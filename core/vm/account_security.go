@@ -322,8 +322,12 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 			if err != nil {
 				return err
 			}
-			if active == (common.Address{}) || (next.Present && next.Savior == (common.Address{})) {
+			if active == (common.Address{}) {
 				return r.missing
+			}
+			// It could be by a thief who waits, so the owner has to cancel it first.
+			if next.Present {
+				return securityRevert("savior or guardian change scheduled")
 			}
 		}
 	}
@@ -378,9 +382,21 @@ func (c *securityCall) setRole(r securityRole) error {
 	if holder == (common.Address{}) && h.Limited {
 		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, _, err := c.role(r, c.caller)
+	active, scheduled, err := c.role(r, c.caller)
 	if err != nil {
 		return err
+	}
+	// Many contracts holding ether for others make calls chosen by their users, so
+	// a call doesn't show that a contract agrees. It can only opt in while it is
+	// created, when it has no code yet. An account with a key can do so at any time.
+	// Accounts which disabled it are excluded, as some never had one (EIP-7851).
+	if active == (common.Address{}) && !scheduled.Present {
+		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
+			return err
+		}
+		if code := c.evm.StateDB.GetCode(c.caller); len(code) != 0 && !types.IsEIP7702Delegation(code) {
+			return securityRevert("contract did not opt in when created")
+		}
 	}
 	// Naming the active address again cancels a scheduled replacement.
 	var (
