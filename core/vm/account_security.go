@@ -30,7 +30,7 @@ import (
 )
 
 // This file implements the native system contract holding the spending limit,
-// the compromised flag and the savior of accounts, and the EVM-side hooks which
+// the compromised flag, the savior and the guardian of accounts, and the EVM-side hooks which
 // enforce them. The accounting rules live in core/accountsecurity.
 
 func securitySelector(sig string) [4]byte {
@@ -41,17 +41,22 @@ var (
 	selSetSpendingLimit    = securitySelector("setSpendingLimit(uint256,uint64)")
 	selRemoveSpendingLimit = securitySelector("removeSpendingLimit()")
 	selSetSavior           = securitySelector("setCompromisedSavior(address)")
+	selSetGuardian         = securitySelector("setGuardian(address)")
 	selDeclare             = securitySelector("declareCompromised()")
+	selDeclareFor          = securitySelector("declareCompromisedFor(address)")
 	selDeclareBySig        = securitySelector("declareCompromisedBySig(address,uint8,bytes32,bytes32)")
 	selSweep               = securitySelector("saviorSweep(address,address,uint256)")
 	selIsCompromised       = securitySelector("isCompromised(address)")
 	selSaviorOf            = securitySelector("saviorOf(address)")
 	selSpendingLimitOf     = securitySelector("spendingLimitOf(address)")
 	selPendingSaviorOf     = securitySelector("pendingSaviorOf(address)")
+	selGuardianOf          = securitySelector("guardianOf(address)")
+	selPendingGuardianOf   = securitySelector("pendingGuardianOf(address)")
 	selPendingLimitOf      = securitySelector("pendingLimitOf(address)")
 
 	eventLimit       = crypto.Keccak256Hash([]byte("SpendingLimitSet(address,uint256,uint64,uint256)"))
 	eventSavior      = crypto.Keccak256Hash([]byte("CompromisedSaviorSet(address,address,uint256)"))
+	eventGuardian    = crypto.Keccak256Hash([]byte("GuardianSet(address,address,uint256)"))
 	eventCompromised = crypto.Keccak256Hash([]byte("Compromised(address,address)"))
 	eventSweep       = crypto.Keccak256Hash([]byte("SaviorSweep(address,address,uint256)"))
 
@@ -177,15 +182,27 @@ func (c *securityCall) header(account common.Address) (accountsecurity.Header, e
 	return h, pendingErr
 }
 
-// saviors returns the active savior and the change scheduled for it, treating a
-// matured change as applied. A change does not mature once compromised, since
-// the declaration resolves and clears it.
-func (c *securityCall) saviors(account common.Address) (common.Address, accountsecurity.PendingSavior, error) {
-	raw, err := c.load(accountsecurity.SaviorSlot(account))
+// securityRole is an address an account names in advance, together with the
+// change scheduled for it.
+type securityRole struct {
+	active, next func(common.Address) common.Hash // slots
+	event        common.Hash
+}
+
+var (
+	roleSavior   = securityRole{accountsecurity.SaviorSlot, accountsecurity.NextSaviorSlot, eventSavior}
+	roleGuardian = securityRole{accountsecurity.GuardianSlot, accountsecurity.NextGuardianSlot, eventGuardian}
+)
+
+// role returns the active holder of a role and the change scheduled for it,
+// treating a matured change as applied. A change of the savior does not mature
+// once compromised, since the declaration resolves and clears it.
+func (c *securityCall) role(r securityRole, account common.Address) (common.Address, accountsecurity.PendingSavior, error) {
+	raw, err := c.load(r.active(account))
 	if err != nil {
 		return common.Address{}, accountsecurity.PendingSavior{}, err
 	}
-	rawNext, err := c.load(accountsecurity.NextSaviorSlot(account))
+	rawNext, err := c.load(r.next(account))
 	if err != nil {
 		return common.Address{}, accountsecurity.PendingSavior{}, err
 	}
@@ -196,11 +213,11 @@ func (c *securityCall) saviors(account common.Address) (common.Address, accounts
 	return common.BytesToAddress(raw[:]), next, nil
 }
 
-func (c *securityCall) storeSaviors(account, savior common.Address, next accountsecurity.PendingSavior) error {
-	if err := c.store(accountsecurity.SaviorSlot(account), common.BytesToHash(savior[:])); err != nil {
+func (c *securityCall) storeRole(r securityRole, account, active common.Address, next accountsecurity.PendingSavior) error {
+	if err := c.store(r.active(account), common.BytesToHash(active[:])); err != nil {
 		return err
 	}
-	return c.store(accountsecurity.NextSaviorSlot(account), next.Encode())
+	return c.store(r.next(account), next.Encode())
 }
 
 func (c *securityCall) word(i int) *uint256.Int {
@@ -233,9 +250,13 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 	case selRemoveSpendingLimit:
 		words, mutating, fn = 0, true, func() ([]byte, error) { return nil, c.changeLimit(nil) }
 	case selSetSavior:
-		words, mutating, fn = 1, true, c.setSavior
+		words, mutating, fn = 1, true, func() ([]byte, error) { return nil, c.setRole(roleSavior) }
+	case selSetGuardian:
+		words, mutating, fn = 1, true, func() ([]byte, error) { return nil, c.setRole(roleGuardian) }
 	case selDeclare:
 		words, mutating, fn = 0, true, func() ([]byte, error) { return nil, c.declare(c.caller) }
+	case selDeclareFor:
+		words, mutating, fn = 1, true, c.declareFor
 	case selDeclareBySig:
 		words, mutating, fn = 4, true, c.declareBySig
 	case selSweep:
@@ -243,9 +264,13 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 	case selIsCompromised:
 		words, fn = 1, c.isCompromised
 	case selSaviorOf:
-		words, fn = 1, c.saviorOf
+		words, fn = 1, func() ([]byte, error) { return c.roleOf(roleSavior) }
 	case selPendingSaviorOf:
-		words, fn = 1, c.pendingSaviorOf
+		words, fn = 1, func() ([]byte, error) { return c.pendingRoleOf(roleSavior) }
+	case selGuardianOf:
+		words, fn = 1, func() ([]byte, error) { return c.roleOf(roleGuardian) }
+	case selPendingGuardianOf:
+		words, fn = 1, func() ([]byte, error) { return c.pendingRoleOf(roleGuardian) }
 	case selSpendingLimitOf:
 		words, fn = 1, c.spendingLimitOf
 	case selPendingLimitOf:
@@ -286,14 +311,20 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 	}
 	// A limited account always has a savior. Limits can be tightened at once, so
 	// a thief could otherwise set one of zero to hold the funds hostage, as the
-	// account could no longer pay for any transaction.
+	// account could no longer pay for any transaction. It always has a guardian
+	// too, since a thief can disable the key the owner would declare with.
 	if limit != nil && !h.Limited {
-		savior, next, err := c.saviors(c.caller)
-		if err != nil {
-			return err
-		}
-		if savior == (common.Address{}) || (next.Present && next.Savior == (common.Address{})) {
-			return securityRevert("no active savior")
+		for _, r := range []struct {
+			role    securityRole
+			missing securityRevert
+		}{{roleSavior, "no active savior"}, {roleGuardian, "no active guardian"}} {
+			active, next, err := c.role(r.role, c.caller)
+			if err != nil {
+				return err
+			}
+			if active == (common.Address{}) || (next.Present && next.Savior == (common.Address{})) {
+				return r.missing
+			}
 		}
 	}
 	effective := c.now
@@ -328,61 +359,90 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 	return c.log(append(data, word(effective)...), eventLimit, common.BytesToHash(c.caller[:]))
 }
 
-func (c *securityCall) setSavior() ([]byte, error) {
-	savior, err := c.address(0)
+// setRole schedules a change of the savior or the guardian.
+func (c *securityCall) setRole(r securityRole) error {
+	holder, err := c.address(0)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if savior == c.caller {
-		return nil, securityRevert("savior is the account")
+	if holder == c.caller {
+		return securityRevert("address is the account")
 	}
 	h, err := c.header(c.caller)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if h.Compromised {
-		return nil, securityRevert("account compromised")
+		return securityRevert("account compromised")
 	}
-	if savior == (common.Address{}) && h.Limited {
-		return nil, securityRevert("spending limit needs a savior")
+	if holder == (common.Address{}) && h.Limited {
+		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, _, err := c.saviors(c.caller)
+	active, _, err := c.role(r, c.caller)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// Naming the active savior again cancels a scheduled replacement.
+	// Naming the active address again cancels a scheduled replacement.
 	var (
 		next      accountsecurity.PendingSavior
 		effective = c.now
 	)
-	if savior != active {
+	if holder != active {
 		effective = c.now + accountsecurity.Delay
-		next = accountsecurity.PendingSavior{Present: true, Savior: savior, EffectiveAt: effective}
+		next = accountsecurity.PendingSavior{Present: true, Savior: holder, EffectiveAt: effective}
 	}
-	if err := c.storeSaviors(c.caller, active, next); err != nil {
-		return nil, err
+	if err := c.storeRole(r, c.caller, active, next); err != nil {
+		return err
 	}
-	return nil, c.log(word(effective), eventSavior, common.BytesToHash(c.caller[:]), common.BytesToHash(savior[:]))
+	return c.log(word(effective), r.event, common.BytesToHash(c.caller[:]), common.BytesToHash(holder[:]))
 }
 
+// declareFor is the declaration by the guardian. It does not depend on the key
+// of the account, which a thief may have disabled or replaced.
+func (c *securityCall) declareFor() ([]byte, error) {
+	account, err := c.address(0)
+	if err != nil {
+		return nil, err
+	}
+	guardian, _, err := c.role(roleGuardian, account)
+	if err != nil {
+		return nil, err
+	}
+	if guardian != c.caller {
+		return nil, securityRevert("caller is not the guardian")
+	}
+	return nil, c.declare(account)
+}
+
+// secp256k1HalfN is half the curve order, the largest s value accepted.
+var secp256k1HalfN = new(uint256.Int).Rsh(uint256.MustFromBig(crypto.S256().Params().N), 1)
+
+// declareBySig accepts what the active ECRECOVER precompile accepts for the
+// account. Rules on which keys still have authority over it thus apply here too.
 func (c *securityCall) declareBySig() ([]byte, error) {
 	account, err := c.address(0)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.use(params.EcrecoverGas); err != nil {
+	if c.word(3).Gt(secp256k1HalfN) {
+		return nil, securityRevert("invalid signature")
+	}
+	addr := common.BytesToAddress([]byte{1})
+	precompile, ok := c.evm.precompile(addr)
+	if !ok {
+		return nil, securityRevert("invalid signature")
+	}
+	input := append(DeclareCompromisedHash(c.evm.chainConfig.ChainID, account).Bytes(), c.args[32:128]...)
+	signer, gas, err := RunPrecompiledContract(c.evm.StateDB, precompile, addr, input, c.gas, c.evm.Config.Tracer, c.evm.chainRules, nil)
+	c.gas = gas
+	if err != nil {
 		return nil, err
 	}
-	v, r, s := c.word(1), c.word(2), c.word(3)
-	if !v.IsUint64() || (v.Uint64() != 27 && v.Uint64() != 28) || !crypto.ValidateSignatureValues(byte(v.Uint64()-27), r.ToBig(), s.ToBig(), true) {
+	if !bytes.Equal(signer, common.LeftPadBytes(account[:], 32)) {
 		return nil, securityRevert("invalid signature")
 	}
-	sig := append(append([]byte{}, c.args[64:128]...), byte(v.Uint64()-27))
-	pub, err := crypto.SigToPub(DeclareCompromisedHash(c.evm.chainConfig.ChainID, account).Bytes(), sig)
-	if err != nil || crypto.PubkeyToAddress(*pub) != account {
-		return nil, securityRevert("invalid signature")
-	}
-	// The key of an EIP-7851 account has no authority left.
+	// The key of an EIP-7851 account has no authority left, even if the account
+	// vouches for its signatures under EIP-8151.
 	access := params.WarmAccountAccessAmsterdam
 	if !c.evm.StateDB.AddressInAccessList(account) {
 		access = params.ColdAccountAccessAmsterdam
@@ -407,7 +467,7 @@ func (c *securityCall) declare(account common.Address) error {
 	if h.Compromised {
 		return securityRevert("account compromised")
 	}
-	savior, _, err := c.saviors(account)
+	savior, _, err := c.role(roleSavior, account)
 	if err != nil {
 		return err
 	}
@@ -418,7 +478,7 @@ func (c *securityCall) declare(account common.Address) error {
 	if err := c.store(accountsecurity.HeaderSlot(account), h.Encode()); err != nil {
 		return err
 	}
-	if err := c.storeSaviors(account, savior, accountsecurity.PendingSavior{}); err != nil {
+	if err := c.storeRole(roleSavior, account, savior, accountsecurity.PendingSavior{}); err != nil {
 		return err
 	}
 	return c.log(nil, eventCompromised, common.BytesToHash(account[:]), common.BytesToHash(savior[:]))
@@ -442,7 +502,7 @@ func (c *securityCall) sweep() ([]byte, error) {
 	if !h.Compromised {
 		return nil, securityRevert("account not compromised")
 	}
-	savior, _, err := c.saviors(account)
+	savior, _, err := c.role(roleSavior, account)
 	if err != nil {
 		return nil, err
 	}
@@ -495,22 +555,22 @@ func (c *securityCall) isCompromised() ([]byte, error) {
 	return boolWord(h.Compromised), nil
 }
 
-func (c *securityCall) saviorOf() ([]byte, error) {
+func (c *securityCall) roleOf(r securityRole) ([]byte, error) {
 	account, err := c.address(0)
 	if err != nil {
 		return nil, err
 	}
-	savior, _, err := c.saviors(account)
-	return common.BytesToHash(savior[:]).Bytes(), err
+	active, _, err := c.role(r, account)
+	return common.BytesToHash(active[:]).Bytes(), err
 }
 
-// pendingSaviorOf returns (bool scheduled, address savior, uint256 effectiveAt).
-func (c *securityCall) pendingSaviorOf() ([]byte, error) {
+// pendingRoleOf returns (bool scheduled, address holder, uint256 effectiveAt).
+func (c *securityCall) pendingRoleOf(r securityRole) ([]byte, error) {
 	account, err := c.address(0)
 	if err != nil {
 		return nil, err
 	}
-	_, next, err := c.saviors(account)
+	_, next, err := c.role(r, account)
 	out := append(boolWord(next.Present), common.BytesToHash(next.Savior[:]).Bytes()...)
 	return append(out, word(next.EffectiveAt)...), err
 }

@@ -47,13 +47,15 @@ var (
 	limProxy   = common.HexToAddress("0xc0de04") // DELEGATECALLs the system contract
 	limReverts = common.HexToAddress("0xc0de05") // like limCaller, then reverts
 
-	victimKey, _ = crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
-	saviorKey, _ = crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
-	thiefKey, _  = crypto.HexToECDSA("45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8")
-	victim       = crypto.PubkeyToAddress(victimKey.PublicKey)
-	savior       = crypto.PubkeyToAddress(saviorKey.PublicKey)
-	thief        = crypto.PubkeyToAddress(thiefKey.PublicKey)
-	safe         = common.HexToAddress("0x5afe")
+	victimKey, _   = crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	saviorKey, _   = crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
+	thiefKey, _    = crypto.HexToECDSA("45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8")
+	guardianKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	guardian       = crypto.PubkeyToAddress(guardianKey.PublicKey)
+	victim         = crypto.PubkeyToAddress(victimKey.PublicKey)
+	savior         = crypto.PubkeyToAddress(saviorKey.PublicKey)
+	thief          = crypto.PubkeyToAddress(thiefKey.PublicKey)
+	safe           = common.HexToAddress("0x5afe")
 )
 
 func limConfig() *params.ChainConfig {
@@ -86,7 +88,7 @@ func pack(sig string, args ...any) []byte {
 	return out
 }
 
-// limAlloc returns funded accounts, the victim having a savior, and helper contracts. limCaller expects (address to, uint256
+// limAlloc returns funded accounts, the victim having a savior and a guardian, and helper contracts. limCaller expects (address to, uint256
 // value) without a selector, limCreator (uint256 value), limBoom (address to).
 func limAlloc() types.GenesisAlloc {
 	transfer := func() *program.Program {
@@ -104,7 +106,8 @@ func limAlloc() types.GenesisAlloc {
 
 	return types.GenesisAlloc{
 		limSystem: {Nonce: 1, Code: accountsecurity.Code, Storage: map[common.Hash]common.Hash{
-			accountsecurity.SaviorSlot(victim): common.BytesToHash(savior[:]),
+			accountsecurity.SaviorSlot(victim):   common.BytesToHash(savior[:]),
+			accountsecurity.GuardianSlot(victim): common.BytesToHash(guardian[:]),
 		}},
 		limCaller:  {Nonce: 1, Code: ok.Bytes()},
 		limReverts: {Nonce: 1, Code: transfer().Push(0).Push(0).Op(vm.REVERT).Bytes()},
@@ -113,6 +116,7 @@ func limAlloc() types.GenesisAlloc {
 		limProxy:   {Nonce: 1, Code: proxy.Bytes()},
 		victim:     {Balance: ether(100_000)},
 		savior:     {Balance: ether(10_000)},
+		guardian:   {Balance: ether(10_000)},
 		thief:      {Balance: ether(10_000)},
 	}
 }
@@ -122,6 +126,8 @@ type limEnv struct {
 	cfg *params.ChainConfig
 	db  *state.StateDB
 	now uint64
+
+	precompiles vm.PrecompiledContracts // replaces those of the fork if set
 }
 
 func newLimEnv(t *testing.T) *limEnv {
@@ -182,6 +188,9 @@ func (e *limEnv) try(key *ecdsa.PrivateKey, tx limTx) (*ExecutionResult, error) 
 		CostPerStateByte: params.CostPerStateByte,
 	}
 	evm := vm.NewEVM(ctx, e.db, e.cfg, vm.Config{})
+	if e.precompiles != nil {
+		evm.SetPrecompiles(e.precompiles)
+	}
 	msg, err := TransactionToMessage(types.MustSignNewTx(key, signer, data), signer, ctx.BaseFee)
 	if err != nil {
 		e.t.Fatal(err)
@@ -608,6 +617,9 @@ func TestLimitGas(t *testing.T) {
 	}
 	e := newBareLimEnv(t)
 	t.Logf("setCompromisedSavior: %d", e.ok(victimKey, e.system("setCompromisedSavior(address)", savior)).UsedGas)
+	e.db.SetState(limSystem, accountsecurity.GuardianSlot(victim), common.Hash{})
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+	t.Logf("setGuardian: %d", e.ok(victimKey, e.system("setGuardian(address)", guardian)).UsedGas)
 	e.now += accountsecurity.Delay
 	t.Logf("setSpendingLimit: %d", e.ok(victimKey, e.system("setSpendingLimit(uint256,uint64)", ether(1000), limDay)).UsedGas)
 	t.Logf("declareCompromised: %d", e.ok(victimKey, e.system("declareCompromised()")).UsedGas)
@@ -664,7 +676,7 @@ func TestThiefFuzz(t *testing.T) {
 			case 4:
 				e.try(victimKey, e.system([]string{"removeSpendingLimit()", "declareCompromised()"}[rng.Intn(20)/19]))
 			case 5:
-				e.try(victimKey, e.system("setCompromisedSavior(address)", []common.Address{thief, {}}[rng.Intn(2)]))
+				e.try(victimKey, e.system([]string{"setCompromisedSavior(address)", "setGuardian(address)"}[rng.Intn(2)], []common.Address{thief, {}}[rng.Intn(2)]))
 			case 6:
 				e.delegate(codes[rng.Intn(len(codes))])
 			default:
@@ -684,6 +696,13 @@ func TestThiefFuzz(t *testing.T) {
 			ratio, _ := new(big.Rat).SetFrac(lost, bound).Float64()
 			worst = max(worst, ratio)
 		}
+		// Whatever the thief did, the guardian can still end it, and the savior is
+		// the original one.
+		if !e.header().Compromised {
+			e.now = min(e.now, start+accountsecurity.Delay-1)
+			e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
+		}
+		e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, 1))
 	}
 	t.Logf("highest share of the bound reached: %.4f", worst)
 	if worst < 0.5 {
@@ -833,6 +852,7 @@ func TestLimitSmartAccount(t *testing.T) {
 	system := func(sig string, args ...any) limTx { return exec(limSystem, new(big.Int), pack(sig, args...)) }
 
 	e.ok(thiefKey, system("setCompromisedSavior(address)", savior))
+	e.ok(thiefKey, system("setGuardian(address)", guardian))
 	e.now += accountsecurity.Delay
 	e.ok(thiefKey, system("setSpendingLimit(uint256,uint64)", ether(1000), limDay))
 	if e.header().Limited {

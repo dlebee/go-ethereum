@@ -17,6 +17,9 @@
 package core
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -24,12 +27,13 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 )
 
-// TestThiefDisablesKey documents a flaw of the current draft. The thief turns off
-// the key it stole with EIP-7851, which takes away the owner's only way to declare
-// the account compromised. The timelock then runs out with nobody able to react.
+// TestThiefDisablesKey covers a thief who turns off the stolen key with EIP-7851.
+// The owner can no longer declare the account compromised, so without a guardian
+// the timelock would run out with nobody able to react.
 func TestThiefDisablesKey(t *testing.T) {
 	e := newLimEnv(t)
 	e.setLimit(1000, limDay)
@@ -73,13 +77,133 @@ func TestThiefDisablesKey(t *testing.T) {
 	e.fails(saviorKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted)
 	e.fails(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, 1), vm.ErrExecutionReverted)
 
-	// The limit holds until the timelock ends. Then the thief takes everything.
-	e.fails(thiefKey, limTx{to: &victim, data: arg(thief, ether(90_000))}, vm.ErrExecutionReverted)
-	e.now += accountsecurity.Delay
+	// The limit holds until the timelock ends.
 	balance := e.balance(victim)
-	e.ok(thiefKey, limTx{to: &victim, data: arg(thief, balance)})
-	if e.balance(victim).Sign() != 0 {
-		t.Fatalf("%v left", e.balance(victim))
+	everything := limTx{to: &victim, data: arg(thief, balance)}
+	e.fails(thiefKey, everything, vm.ErrExecutionReverted)
+
+	t.Run("no reaction", func(t *testing.T) {
+		snapshot, now := e.db.Copy(), e.now
+		defer func() { e.db, e.now = snapshot, now }()
+		e.now += accountsecurity.Delay
+		e.ok(thiefKey, everything)
+		if e.balance(victim).Sign() != 0 {
+			t.Fatalf("%v left", e.balance(victim))
+		}
+	})
+	t.Run("guardian", func(t *testing.T) {
+		// Replacing the guardian comes too late, even in the first second.
+		e.ok(thiefKey, limTx{to: &victim, data: append(arg(limSystem, 0), pack("setGuardian(address)", thief)...)})
+		e.now += accountsecurity.Delay - 1
+		e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
+		e.now += 10 * accountsecurity.Delay
+		e.fails(thiefKey, everything, vm.ErrExecutionReverted)
+		e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, balance))
+		if e.balance(victim).Sign() != 0 || e.balance(safe).Cmp(balance) != 0 {
+			t.Fatalf("rescued %v of %v", e.balance(safe), balance)
+		}
+	})
+}
+
+func TestGuardian(t *testing.T) {
+	var (
+		e       = newLimEnv(t)
+		limit   = e.system("setSpendingLimit(uint256,uint64)", ether(1000), limDay)
+		remove  = e.system("setGuardian(address)", common.Address{})
+		declare = e.system("declareCompromisedFor(address)", victim)
+	)
+	// A limit needs an active guardian, whose removal isn't scheduled.
+	e.db.SetState(limSystem, accountsecurity.GuardianSlot(victim), common.Hash{})
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+	e.fails(victimKey, limit, vm.ErrExecutionReverted)
+	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
+	e.fails(victimKey, e.system("setGuardian(address)", victim), vm.ErrExecutionReverted)
+	e.ok(victimKey, e.system("setGuardian(address)", guardian))
+	e.now += accountsecurity.Delay - 1
+	e.fails(victimKey, limit, vm.ErrExecutionReverted)
+	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
+	e.now++
+	e.ok(victimKey, remove)
+	e.fails(victimKey, limit, vm.ErrExecutionReverted)
+	e.ok(victimKey, e.system("setGuardian(address)", guardian))
+	e.ok(victimKey, limit)
+	e.fails(victimKey, remove, vm.ErrExecutionReverted)
+
+	view := func(sig string) []byte { return e.ok(thiefKey, e.system(sig, victim)).ReturnData }
+	if got := view("guardianOf(address)"); common.BytesToAddress(got) != guardian {
+		t.Fatalf("guardian %x", got)
 	}
-	t.Logf("the thief took %v wei", balance)
+	e.ok(victimKey, e.system("setGuardian(address)", safe))
+	want := arg(1, safe, int(e.now+accountsecurity.Delay))
+	if got := view("pendingGuardianOf(address)"); !bytes.Equal(got, want) {
+		t.Fatalf("scheduled guardian %x, want %x", got, want)
+	}
+
+	// The guardian can declare, and nothing else.
+	e.fails(guardianKey, e.system("saviorSweep(address,address,uint256)", victim, guardian, 1), vm.ErrExecutionReverted)
+	for _, key := range []*ecdsa.PrivateKey{thiefKey, saviorKey, victimKey} {
+		e.fails(key, declare, vm.ErrExecutionReverted)
+	}
+	e.ok(guardianKey, declare)
+	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
+	e.fails(guardianKey, e.system("saviorSweep(address,address,uint256)", victim, guardian, 1), vm.ErrExecutionReverted)
+	e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, 1))
+
+	// There is nobody to recover the funds without a savior.
+	e = newBareLimEnv(t)
+	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
+}
+
+// keystoreRecover stands in for the ECRECOVER of EIP-8585, which this client does
+// not implement. The victim has replaced its key, and the proof of a claim under
+// the new one is in the transaction if proven is set.
+type keystoreRecover struct {
+	vm.PrecompiledContract
+	proven bool
+}
+
+func (k *keystoreRecover) Run(input []byte) ([]byte, error) {
+	r, s := common.BytesToHash(input[64:96]), common.BytesToHash(input[96:128])
+	if r == (common.Hash{}) && k.proven && s == common.BytesToHash(victim[:]) {
+		return s[:], nil
+	}
+	out, err := k.PrecompiledContract.Run(input)
+	if common.BytesToAddress(out) == victim {
+		return nil, err
+	}
+	return out, err
+}
+
+// TestDeclareFollowsEcrecover checks that a signature counts if and only if the
+// ECRECOVER precompile accepts it for the account.
+func TestDeclareFollowsEcrecover(t *testing.T) {
+	var (
+		e     = newLimEnv(t)
+		ecrec = common.BytesToAddress([]byte{1})
+		rules = e.cfg.Rules(common.Big1, true, e.now)
+		proof = e.system("declareCompromisedBySig(address,uint8,bytes32,bytes32)", victim, 27, common.Hash{}, common.BytesToHash(victim[:]))
+	)
+	e.setLimit(1000, limDay)
+	e.fails(thiefKey, proof, vm.ErrExecutionReverted)
+
+	keystore := &keystoreRecover{PrecompiledContract: vm.ActivePrecompiledContracts(rules)[ecrec]}
+	e.precompiles = vm.ActivePrecompiledContracts(rules)
+	e.precompiles[ecrec] = keystore
+	e.fails(thiefKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted) // the old key
+	e.fails(thiefKey, proof, vm.ErrExecutionReverted)
+	keystore.proven = true
+	e.ok(thiefKey, proof)
+	if !e.header().Compromised {
+		t.Fatal("not compromised")
+	}
+
+	// The other signature of the same message, with the high s value.
+	e = newLimEnv(t)
+	tx := e.signedDeclaration(victimKey)
+	args := tx.data[4:]
+	s := new(big.Int).Sub(crypto.S256().Params().N, new(big.Int).SetBytes(args[96:128]))
+	copy(args[96:128], common.BigToHash(s).Bytes())
+	args[63] = 27 + 28 - args[63]
+	e.fails(thiefKey, tx, vm.ErrExecutionReverted)
+	e.ok(thiefKey, e.signedDeclaration(victimKey))
 }

@@ -18,12 +18,14 @@
 // logic, so that the state transition, the EVM and the transaction pool all
 // decide on the same numbers.
 //
-// Every account owns four slots of the system contract, at address || field:
+// Every account owns six slots of the system contract, at address || field:
 //
 //	0 header   flags(8) | period(32) | updated(40) | limit(88) | spent(88)
 //	1 pending  hasLimit(8) | period(32) | effectiveAt(40) | limit(88) | zero(88)
 //	2 savior   address(160), right aligned
 //	3 next     present(8) | zero(24) | effectiveAt(64) | address(160)
+//	4 guardian address(160), right aligned
+//	5 next     like field 3, for the guardian
 //
 // All enforcement data sits in the header, so an account that never opted in
 // costs a single slot read, and a limited one a single additional write.
@@ -41,10 +43,12 @@ const (
 	flagCompromised = 1 << 1 // the account was declared compromised
 	flagPending     = 1 << 2 // the pending slot holds a scheduled weakening
 
-	fieldHeader  = 0
-	fieldPending = 1
-	fieldSavior  = 2
-	fieldNext    = 3
+	fieldHeader       = 0
+	fieldPending      = 1
+	fieldSavior       = 2
+	fieldNextSavior   = 3
+	fieldGuardian     = 4
+	fieldNextGuardian = 5
 
 	// Delay is the time in seconds before a security-weakening change applies.
 	Delay = 14 * 24 * 60 * 60
@@ -84,7 +88,13 @@ func PendingSlot(addr common.Address) common.Hash { return slot(addr, fieldPendi
 func SaviorSlot(addr common.Address) common.Hash { return slot(addr, fieldSavior) }
 
 // NextSaviorSlot returns the slot of a scheduled savior change.
-func NextSaviorSlot(addr common.Address) common.Hash { return slot(addr, fieldNext) }
+func NextSaviorSlot(addr common.Address) common.Hash { return slot(addr, fieldNextSavior) }
+
+// GuardianSlot returns the slot of the active guardian.
+func GuardianSlot(addr common.Address) common.Hash { return slot(addr, fieldGuardian) }
+
+// NextGuardianSlot returns the slot of a scheduled guardian change.
+func NextGuardianSlot(addr common.Address) common.Hash { return slot(addr, fieldNextGuardian) }
 
 // Limit is a token bucket configuration: Amount may leave at once, and what was
 // spent is restored linearly over Period seconds. The outflow over any interval
@@ -221,7 +231,8 @@ func (p *PendingLimit) Encode() (raw common.Hash) {
 	return raw
 }
 
-// PendingSavior is a scheduled savior change. A zero address removes it.
+// PendingSavior is a scheduled change of the savior or, in its own slot, of the
+// guardian. A zero address removes it.
 type PendingSavior struct {
 	Present     bool
 	Savior      common.Address
