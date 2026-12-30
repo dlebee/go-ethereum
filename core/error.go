@@ -66,6 +66,10 @@ var (
 	// have enough funds for transfer(topmost call only).
 	ErrInsufficientFundsForTransfer = errors.New("insufficient funds for transfer")
 
+	// ErrSpendingLimit is returned if the transaction fee exceeds what the sender
+	// may currently spend, which is nothing for compromised accounts.
+	ErrSpendingLimit = errors.New("transaction fee exceeds account spending limit")
+
 	// ErrInsufficientFunds is returned if the total cost of executing a transaction
 	// is higher than the balance of the user's account.
 	ErrInsufficientFunds = errors.New("insufficient funds for gas * price + value")

@@ -40,6 +40,7 @@ var (
 	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
 	ErrSelfDelegateNoDelegation = errors.New("self-delegate without delegation")
 	ErrSelfDelegateZeroTarget   = errors.New("self-delegate to zero address")
+	ErrSpendingLimitExceeded    = errors.New("account spending limit exceeded")
 
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.

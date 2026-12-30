@@ -23,6 +23,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/accountsecurity"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -434,6 +435,8 @@ type stateTransition struct {
 	gasRemaining vm.GasBudget
 	state        vm.StateDB
 	evm          *vm.EVM
+	limited      bool // whether fees are subject to a spending limit
+	limitPending bool // whether buying gas accessed the pending limit slot
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -515,6 +518,28 @@ func (st *stateTransition) buyGas() error {
 	}
 	if have, want := st.state.GetBalance(st.msg.From), balanceCheck; have.Cmp(want) < 0 {
 		return fmt.Errorf("%w: address %v have %v want %v", ErrInsufficientFunds, st.msg.From.Hex(), have, want)
+	}
+	// Fees are an outflow like any other: a thief could otherwise drain a limited
+	// account by overpaying a colluding block builder. As with the balance, the
+	// worst case has to be covered, but only the actual price is recorded.
+	if st.evm.GetRules().IsAccountLimits {
+		var (
+			now    = st.evm.Context.Time
+			raw    = st.state.GetState(accountsecurity.Address, accountsecurity.HeaderSlot(st.msg.From))
+			header = accountsecurity.Load(st.state, st.msg.From, now)
+		)
+		st.limitPending = accountsecurity.DecodeHeader(raw).Pending
+		if header.Restricted() {
+			worst := new(uint256.Int).Set(balanceCheck)
+			if st.msg.Value != nil {
+				worst.Sub(worst, st.msg.Value)
+			}
+			if have := header.Available(); worst.Gt(have) {
+				return fmt.Errorf("%w: address %v available %v want %v", ErrSpendingLimit, st.msg.From.Hex(), have, worst)
+			}
+			accountsecurity.Debit(st.state, st.msg.From, mgval, now)
+			st.limited = true
+		}
 	}
 	// Deduct the gas cost from the sender's balance
 	st.state.SubBalance(st.msg.From, mgval, tracing.BalanceDecreaseGasBuy)
@@ -748,6 +773,16 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Restricted senders pay for the update of their spending record.
+	if st.limited {
+		intrinsicGas += params.LimitedSenderGas
+		if msg.GasLimit < intrinsicGas {
+			return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, msg.GasLimit, intrinsicGas)
+		}
+		if !msg.skipExecutionGasCap && intrinsicGas > params.MaxTxGas {
+			return nil, fmt.Errorf("%w: intrinsic cost %v, floor: %v", ErrFloorDataGas, intrinsicGas, floorDataGas)
+		}
+	}
 	// Top-call affordability, the sender must still be able to cover the value
 	// transfer of the top frame after gas pre-pay.
 	value := msg.Value
@@ -763,6 +798,19 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	// - reset transient storage(EIP-1153)
 	// - enable block-level accessList construction (EIP-7928)
 	st.state.Prepare(rules, msg.From, st.evm.Context.Coinbase, msg.To, vm.ActivePrecompiles(rules), msg.AccessList)
+
+	// The spending record of the sender was accessed when buying gas. This is
+	// before the recording of the block access list starts, so read it again.
+	if rules.IsAccountLimits {
+		header := accountsecurity.HeaderSlot(msg.From)
+		st.state.AddSlotToAccessList(accountsecurity.Address, header)
+		st.state.GetState(accountsecurity.Address, header)
+		if st.limitPending {
+			pending := accountsecurity.PendingSlot(msg.From)
+			st.state.AddSlotToAccessList(accountsecurity.Address, pending)
+			st.state.GetState(accountsecurity.Address, pending)
+		}
+	}
 
 	// Initialize the running gas budget with the post-intrinsic remainder.
 	st.initRuntimeGasBudget(rules, intrinsicGas)
@@ -893,7 +941,7 @@ func (st *stateTransition) executeCreate(rules params.Rules, value *uint256.Int)
 	// its gas left, but the refill above repays the execution gas the charge
 	// originally borrowed, and on a halt that repayment must be burned as
 	// well. The state dimension is left untouched.
-	if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted {
+	if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted && vmerr != vm.ErrSpendingLimitExceeded {
 		prior = st.gasRemaining
 		st.gasRemaining.DrainExecution()
 		st.traceBudgetChange(prior, tracing.GasChangeCallFailedExecution)
@@ -950,7 +998,7 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 	// its gas left, but the refill above repays the execution gas the charge
 	// originally borrowed, and on a halt that repayment must be burned as
 	// well.
-	if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted {
+	if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted && vmerr != vm.ErrSpendingLimitExceeded {
 		prior = st.gasRemaining
 		st.gasRemaining.DrainExecution()
 		st.traceBudgetChange(prior, tracing.GasChangeCallFailedExecution)
@@ -1125,6 +1173,9 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	if gasLeft > 0 {
 		refund := new(uint256.Int).Mul(uint256.NewInt(gasLeft), st.msg.GasPrice)
 		st.state.AddBalance(st.msg.From, refund, tracing.BalanceIncreaseGasReturn)
+		if st.limited {
+			accountsecurity.Credit(st.state, st.msg.From, refund, st.evm.Context.Time)
+		}
 
 		if st.evm.Config.Tracer.HasGasHook() {
 			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: gasLeft}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)

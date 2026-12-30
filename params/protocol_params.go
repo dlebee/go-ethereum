@@ -289,3 +289,7 @@ var (
 	// EIP-7708 - System logs emitted for ETH transfer and burn
 	EthTransferLogEvent = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef") // keccak256('Transfer(address,address,uint256)')
 )
+
+// LimitedSenderGas is the additional intrinsic gas of transaction senders with a
+// spending limit, for reading and writing their spending record.
+const LimitedSenderGas = ColdStorageAccessAmsterdam + StorageWriteAmsterdam

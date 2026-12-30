@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/accountsecurity"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -157,6 +158,8 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 	evm.precompiles = *activePrecompiledContracts(evm.chainRules)
 
 	switch {
+	case evm.chainRules.IsAccountLimits:
+		evm.table = &accountLimitsInstructionSet
 	case evm.chainRules.IsBogota:
 		evm.table = &bogotaInstructionSet
 	case evm.chainRules.IsAmsterdam:
@@ -292,6 +295,12 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		return nil, gas, ErrInsufficientBalance
 	}
 	snapshot := evm.StateDB.Snapshot()
+
+	// Count the outflow against the spending limit of the caller. Nothing was
+	// modified yet if that fails, and a failing frame reverts it.
+	if !syscall && caller != addr && !evm.spend(caller, value) {
+		return nil, gas, ErrSpendingLimitExceeded
+	}
 	p, isPrecompile := evm.precompile(addr)
 	if !evm.StateDB.Exist(addr) {
 		if !isPrecompile && evm.chainRules.IsEIP158 && value.IsZero() {
@@ -307,7 +316,9 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		evm.Context.Transfer(evm.StateDB, caller, addr, value, &evm.chainRules)
 	}
 
-	if isPrecompile {
+	if evm.chainRules.IsAccountLimits && addr == accountsecurity.Address {
+		ret, gas, err = evm.runAccountSecurity(caller, input, gas, value, evm.readOnly)
+	} else if isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
@@ -447,7 +458,9 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	// future scenarios
 	evm.StateDB.AddBalance(addr, new(uint256.Int), tracing.BalanceChangeTouchAccount)
 
-	if p, isPrecompile := evm.precompile(addr); isPrecompile {
+	if evm.chainRules.IsAccountLimits && addr == accountsecurity.Address {
+		ret, gas, err = evm.runAccountSecurity(caller, input, gas, nil, true)
+	} else if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	} else {
 		contract := NewContract(caller, addr, new(uint256.Int), gas, evm.jumpDests)
@@ -487,6 +500,9 @@ func (evm *EVM) createFramePreCheck(caller common.Address, value *uint256.Int) e
 	}
 	if !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return ErrInsufficientBalance
+	}
+	if !evm.maySpend(caller, value) {
+		return ErrSpendingLimitExceeded
 	}
 	nonce := evm.StateDB.GetNonce(caller)
 	if nonce+1 < nonce {
@@ -609,6 +625,12 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	// It might be possible the contract code is deployed to a pre-existent
 	// account with non-zero balance.
 	snapshot := evm.StateDB.Snapshot()
+
+	// Only the top-level frame can fail here, nested ones were checked before.
+	// The nonce is already incremented, as required for an included transaction.
+	if !evm.spend(caller, value) {
+		return nil, common.Address{}, gas, ErrSpendingLimitExceeded
+	}
 	if !evm.StateDB.Exist(address) {
 		evm.StateDB.CreateAccount(address)
 	}

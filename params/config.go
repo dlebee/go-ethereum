@@ -339,6 +339,10 @@ type ChainConfig struct {
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"` // Amsterdam switch time (nil = no fork, 0 = already on amsterdam)
 	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`    // Bogota switch time (nil = no fork, 0 = already on bogota)
 
+	// AccountLimitsTime activates protocol-enforced account spending limits. It is
+	// experimental, and has no effect before Bogota.
+	AccountLimitsTime *uint64 `json:"accountLimitsTime,omitempty"`
+
 	PBTTime *uint64 `json:"binaryTrieTime,omitempty"` // EIP-8297 partitioned binary tree switch time (nil = no fork, 0 = already on the tree)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
@@ -472,6 +476,9 @@ func (c *ChainConfig) String() string {
 	if c.BogotaTime != nil {
 		result += fmt.Sprintf(", BogotaTime: %v", *c.BogotaTime)
 	}
+	if c.AccountLimitsTime != nil {
+		result += fmt.Sprintf(", AccountLimitsTime: %v", *c.AccountLimitsTime)
+	}
 	if c.PBTTime != nil {
 		result += fmt.Sprintf(", PBTTime: %v", *c.PBTTime)
 	}
@@ -569,6 +576,9 @@ func (c *ChainConfig) Description() string {
 	}
 	if c.BogotaTime != nil {
 		banner += fmt.Sprintf(" - Bogota:                      @%-10v\n", *c.BogotaTime)
+	}
+	if c.AccountLimitsTime != nil {
+		banner += fmt.Sprintf(" - Account limits (experimental): @%-10v\n", *c.AccountLimitsTime)
 	}
 	if c.PBTTime != nil {
 		banner += fmt.Sprintf(" - PBT:                         @%-10v\n", *c.PBTTime)
@@ -770,6 +780,11 @@ func (c *ChainConfig) IsAmsterdam(num *big.Int, time uint64) bool {
 // IsBogota returns whether time is either equal to the Bogota fork time or greater.
 func (c *ChainConfig) IsBogota(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.BogotaTime, time)
+}
+
+// IsAccountLimits returns whether account spending limits are active at the time.
+func (c *ChainConfig) IsAccountLimits(num *big.Int, time uint64) bool {
+	return c.IsBogota(num, time) && isTimestampForked(c.AccountLimitsTime, time)
 }
 
 // IsPBT returns whether time is either equal to the EIP-8297 partitioned binary
@@ -1025,6 +1040,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkTimestampIncompatible(c.BogotaTime, newcfg.BogotaTime, headTimestamp) {
 		return newTimestampCompatError("Bogota fork timestamp", c.BogotaTime, newcfg.BogotaTime)
+	}
+	if isForkTimestampIncompatible(c.AccountLimitsTime, newcfg.AccountLimitsTime, headTimestamp) {
+		return newTimestampCompatError("Account limits fork timestamp", c.AccountLimitsTime, newcfg.AccountLimitsTime)
 	}
 	return nil
 }
@@ -1303,6 +1321,7 @@ type Rules struct {
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsBogota                                   bool
+	IsAccountLimits                                         bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1329,5 +1348,6 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
 		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
+		IsAccountLimits:  isMerge && c.IsAccountLimits(num, timestamp),
 	}
 }

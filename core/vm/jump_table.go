@@ -68,6 +68,7 @@ var (
 	osakaInstructionSet            = newOsakaInstructionSet()
 	amsterdamInstructionSet        = newAmsterdamInstructionSet()
 	bogotaInstructionSet           = newBogotaInstructionSet()
+	accountLimitsInstructionSet    = newAccountLimitsInstructionSet()
 )
 
 // JumpTable contains the EVM opcodes supported at a given fork.
@@ -89,6 +90,12 @@ func validate(jt JumpTable) JumpTable {
 		}
 	}
 	return jt
+}
+
+func newAccountLimitsInstructionSet() JumpTable {
+	instructionSet := newBogotaInstructionSet()
+	enableAccountLimits(&instructionSet)
+	return validate(instructionSet)
 }
 
 func newBogotaInstructionSet() JumpTable {
