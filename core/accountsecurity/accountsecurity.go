@@ -64,8 +64,8 @@ var (
 	Code = []byte{0xfe}
 
 	// SaviorApprovalSlot and GuardianApprovalSlot are where an account without a
-	// key stores the address it agrees to, in its own storage. As for the slots
-	// of ERC-1967, no preimage of the keys is known.
+	// key stores the address it agrees to, in its own transient storage. As for
+	// the slots of ERC-1967, no preimage of the keys is known.
 	SaviorApprovalSlot   = approvalSlot("accountsecurity.approval.savior")
 	GuardianApprovalSlot = approvalSlot("accountsecurity.approval.guardian")
 
@@ -85,7 +85,7 @@ func approvalSlot(name string) common.Hash {
 }
 
 // Approval is the content of an approval slot for the given address. The first
-// byte tells the removal, with the zero address, from a slot never written.
+// byte tells the removal, with the zero address, from a key never written.
 func Approval(holder common.Address) (value common.Hash) {
 	value[0] = 1
 	copy(value[12:], holder[:])

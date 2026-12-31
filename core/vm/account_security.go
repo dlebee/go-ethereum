@@ -171,7 +171,7 @@ func (c *securityCall) header(account common.Address) (accountsecurity.Header, e
 type securityRole struct {
 	active, next func(common.Address) common.Hash // slots
 	event        common.Hash
-	approval     common.Hash // slot in the storage of an account without a key
+	approval     common.Hash // key in the transient storage of an account without a key
 }
 
 var (
@@ -370,7 +370,7 @@ func (c *securityCall) setRole(r securityRole) error {
 	if holder == (common.Address{}) && h.Limited {
 		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, scheduled, err := c.role(r, c.caller)
+	active, _, err := c.role(r, c.caller)
 	if err != nil {
 		return err
 	}
@@ -380,8 +380,9 @@ func (c *securityCall) setRole(r securityRole) error {
 	// savior and the guardian gets everything in the end, so this takes more:
 	//
 	//   - a transaction of the account to this contract, which needs its key, or
-	//   - for an account without a key to use, the address in a fixed slot of its
-	//     own storage. Its users can choose its calls, but not what it stores.
+	//   - for an account without a key to use, the address at a fixed key of its
+	//     own transient storage. Its users can choose its calls, but not what it
+	//     stores.
 	if !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
 		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
 			return err
@@ -389,22 +390,14 @@ func (c *securityCall) setRole(r securityRole) error {
 		if types.IsEIP7702Delegation(c.evm.StateDB.GetCode(c.caller)) {
 			return securityRevert("needs a transaction of the account")
 		}
-		access := params.WarmStorageAccessAmsterdam
-		if _, warm := c.evm.StateDB.SlotInAccessList(c.caller, r.approval); !warm {
-			access = params.ColdStorageAccessAmsterdam
-		}
-		if err := c.use(access); err != nil {
+		// The approval is transient, so that none stays behind which somebody
+		// else could use later, or which was planted long ago.
+		if err := c.use(params.WarmStorageReadCostEIP2929); err != nil {
 			return err
 		}
-		c.evm.StateDB.AddSlotToAccessList(c.caller, r.approval)
-		if c.evm.StateDB.GetState(c.caller, r.approval) != accountsecurity.Approval(holder) {
-			return securityRevert("not approved in the storage of the account")
+		if c.evm.StateDB.GetTransientState(c.caller, r.approval) != accountsecurity.Approval(holder) {
+			return securityRevert("not approved in the transient storage of the account")
 		}
-	}
-	// Scheduling the same address again changes nothing, so that repeating a
-	// call can't postpone it. Naming the active one always cancels.
-	if scheduled.Present && scheduled.Savior == holder && holder != active {
-		return nil
 	}
 	// Naming the active address again cancels a scheduled replacement.
 	var (

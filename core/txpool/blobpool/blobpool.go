@@ -1565,7 +1565,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 				continue
 			}
 			at := accountsecurity.DecodePending(p.state.GetState(accountsecurity.Address, accountsecurity.PendingSlot(addr))).EffectiveAt
-			if at <= newHead.Time && (oldHead == nil || at > oldHead.Time) {
+			if at <= newHead.Time && (oldHead == nil || at > oldHead.Time || newHead.Time < oldHead.Time) {
 				rechecks[addr] = struct{}{}
 			}
 		}
