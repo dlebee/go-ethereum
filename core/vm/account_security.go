@@ -18,7 +18,6 @@ package vm
 import (
 	"bytes"
 	"encoding/binary"
-	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/accountsecurity"
@@ -44,7 +43,6 @@ var (
 	selSetGuardian         = securitySelector("setGuardian(address)")
 	selDeclare             = securitySelector("declareCompromised()")
 	selDeclareFor          = securitySelector("declareCompromisedFor(address)")
-	selDeclareBySig        = securitySelector("declareCompromisedBySig(address,uint8,bytes32,bytes32)")
 	selSweep               = securitySelector("saviorSweep(address,address,uint256)")
 	selIsCompromised       = securitySelector("isCompromised(address)")
 	selSaviorOf            = securitySelector("saviorOf(address)")
@@ -59,21 +57,7 @@ var (
 	eventGuardian    = crypto.Keccak256Hash([]byte("GuardianSet(address,address,uint256)"))
 	eventCompromised = crypto.Keccak256Hash([]byte("Compromised(address,address)"))
 	eventSweep       = crypto.Keccak256Hash([]byte("SaviorSweep(address,address,uint256)"))
-
-	eip712DomainType  = crypto.Keccak256([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"))
-	eip712Name        = crypto.Keccak256([]byte("AccountSecurity"))
-	eip712Version     = crypto.Keccak256([]byte("1"))
-	eip712DeclareType = crypto.Keccak256([]byte("DeclareCompromised(address account)"))
 )
-
-// DeclareCompromisedHash returns the EIP-712 digest an account signs to let
-// anyone declare it compromised.
-func DeclareCompromisedHash(chainID *big.Int, account common.Address) common.Hash {
-	domain := crypto.Keccak256(eip712DomainType, eip712Name, eip712Version,
-		common.BigToHash(chainID).Bytes(), common.BytesToHash(accountsecurity.Address[:]).Bytes())
-	message := crypto.Keccak256(eip712DeclareType, common.BytesToHash(account[:]).Bytes())
-	return crypto.Keccak256Hash([]byte{0x19, 0x01}, domain, message)
-}
 
 // securityCall is one execution of the system contract. Storage is metered like
 // SLOAD and SSTORE, except that no refunds are given.
@@ -262,8 +246,6 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 		words, mutating, fn = 0, true, func() ([]byte, error) { return nil, c.declare(c.caller) }
 	case selDeclareFor:
 		words, mutating, fn = 1, true, c.declareFor
-	case selDeclareBySig:
-		words, mutating, fn = 4, true, c.declareBySig
 	case selSweep:
 		words, mutating, fn = 3, true, c.sweep
 	case selIsCompromised:
@@ -433,49 +415,6 @@ func (c *securityCall) declareFor() ([]byte, error) {
 	}
 	if guardian != c.caller {
 		return nil, securityRevert("caller is not the guardian")
-	}
-	return nil, c.declare(account)
-}
-
-// secp256k1HalfN is half the curve order, the largest s value accepted.
-var secp256k1HalfN = new(uint256.Int).Rsh(uint256.MustFromBig(crypto.S256().Params().N), 1)
-
-// declareBySig accepts what the active ECRECOVER precompile accepts for the
-// account. Rules on which keys still have authority over it thus apply here too.
-func (c *securityCall) declareBySig() ([]byte, error) {
-	account, err := c.address(0)
-	if err != nil {
-		return nil, err
-	}
-	if c.word(3).Gt(secp256k1HalfN) {
-		return nil, securityRevert("invalid signature")
-	}
-	addr := common.BytesToAddress([]byte{1})
-	precompile, ok := c.evm.precompile(addr)
-	if !ok {
-		return nil, securityRevert("invalid signature")
-	}
-	input := append(DeclareCompromisedHash(c.evm.chainConfig.ChainID, account).Bytes(), c.args[32:128]...)
-	signer, gas, err := RunPrecompiledContract(c.evm.StateDB, precompile, addr, input, c.gas, c.evm.Config.Tracer, c.evm.chainRules, nil)
-	c.gas = gas
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(signer, common.LeftPadBytes(account[:], 32)) {
-		return nil, securityRevert("invalid signature")
-	}
-	// The key of an EIP-7851 account has no authority left, even if the account
-	// vouches for its signatures under EIP-8151.
-	access := params.WarmAccountAccessAmsterdam
-	if !c.evm.StateDB.AddressInAccessList(account) {
-		access = params.ColdAccountAccessAmsterdam
-	}
-	if err := c.use(access); err != nil {
-		return nil, err
-	}
-	c.evm.StateDB.AddAddressToAccessList(account)
-	if code := c.evm.StateDB.GetCode(account); len(code) != 0 && !types.IsEIP7702Delegation(code) {
-		return nil, securityRevert("key disabled")
 	}
 	return nil, c.declare(account)
 }

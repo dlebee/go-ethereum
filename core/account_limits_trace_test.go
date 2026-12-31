@@ -154,10 +154,8 @@ func TestLimitTraces(t *testing.T) {
 			case op < 21:
 				to := []common.Address{savior, savior, thief, {}, {}, victim}[rng.Intn(6)]
 				step.Op, step.A, tx = "set_savior", hex(to.Big()), e.system("setCompromisedSavior(address)", to)
-			case op == 21 && i > 15:
+			case (op == 21 || op == 22) && i > 15:
 				step.Op, tx = "declare", e.system("declareCompromised()")
-			case op == 22 && i > 15:
-				step.Op, key, tx = "declare", thiefKey, e.signedDeclaration(victimKey)
 			case op >= 24 && op < 28:
 				to := []common.Address{guardian, guardian, thief, {}, {}, victim}[rng.Intn(6)]
 				step.Op, step.A, tx = "set_guardian", hex(to.Big()), e.system("setGuardian(address)", to)

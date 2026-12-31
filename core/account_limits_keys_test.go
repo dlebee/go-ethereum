@@ -19,7 +19,6 @@ package core
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -70,12 +69,11 @@ func TestThiefDisablesKey(t *testing.T) {
 	}
 	e.ok(thiefKey, limTx{to: &victim, data: append(arg(limSystem, 0), pack("removeSpendingLimit()")...)})
 
-	// The owner notices at once, but the key has no say anymore, by transaction or
-	// by signature. The savior can't act before a declaration.
+	// The owner notices at once, but the key has no say anymore. The savior can't
+	// act before a declaration.
 	if _, err := e.try(victimKey, e.system("declareCompromised()")); err == nil {
 		t.Fatal("transaction of a disabled key is valid")
 	}
-	e.fails(saviorKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted)
 	e.fails(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, 1), vm.ErrExecutionReverted)
 
 	// The limit holds until the timelock ends.
@@ -153,60 +151,6 @@ func TestGuardian(t *testing.T) {
 	// There is nobody to recover the funds without a savior.
 	e = newBareLimEnv(t)
 	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
-}
-
-// keystoreRecover stands in for the ECRECOVER of EIP-8585, which this client does
-// not implement. The victim has replaced its key, and the proof of a claim under
-// the new one is in the transaction if proven is set.
-type keystoreRecover struct {
-	vm.PrecompiledContract
-	proven bool
-}
-
-func (k *keystoreRecover) Run(input []byte) ([]byte, error) {
-	r, s := common.BytesToHash(input[64:96]), common.BytesToHash(input[96:128])
-	if r == (common.Hash{}) && k.proven && s == common.BytesToHash(victim[:]) {
-		return s[:], nil
-	}
-	out, err := k.PrecompiledContract.Run(input)
-	if common.BytesToAddress(out) == victim {
-		return nil, err
-	}
-	return out, err
-}
-
-// TestDeclareFollowsEcrecover checks that a signature counts if and only if the
-// ECRECOVER precompile accepts it for the account.
-func TestDeclareFollowsEcrecover(t *testing.T) {
-	var (
-		e     = newLimEnv(t)
-		ecrec = common.BytesToAddress([]byte{1})
-		rules = e.cfg.Rules(common.Big1, true, e.now)
-		proof = e.system("declareCompromisedBySig(address,uint8,bytes32,bytes32)", victim, 27, common.Hash{}, common.BytesToHash(victim[:]))
-	)
-	e.setLimit(1000, limDay)
-	e.fails(thiefKey, proof, vm.ErrExecutionReverted)
-
-	keystore := &keystoreRecover{PrecompiledContract: vm.ActivePrecompiledContracts(rules)[ecrec]}
-	e.precompiles = vm.ActivePrecompiledContracts(rules)
-	e.precompiles[ecrec] = keystore
-	e.fails(thiefKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted) // the old key
-	e.fails(thiefKey, proof, vm.ErrExecutionReverted)
-	keystore.proven = true
-	e.ok(thiefKey, proof)
-	if !e.header().Compromised {
-		t.Fatal("not compromised")
-	}
-
-	// The other signature of the same message, with the high s value.
-	e = newLimEnv(t)
-	tx := e.signedDeclaration(victimKey)
-	args := tx.data[4:]
-	s := new(big.Int).Sub(crypto.S256().Params().N, new(big.Int).SetBytes(args[96:128]))
-	copy(args[96:128], common.BigToHash(s).Bytes())
-	args[63] = 27 + 28 - args[63]
-	e.fails(thiefKey, tx, vm.ErrExecutionReverted)
-	e.ok(thiefKey, e.signedDeclaration(victimKey))
 }
 
 // TestContractsCannotBeOptedIn covers contracts which make calls chosen by their

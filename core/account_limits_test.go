@@ -47,6 +47,8 @@ var (
 	limProxy   = common.HexToAddress("0xc0de04") // DELEGATECALLs the system contract
 	limReverts = common.HexToAddress("0xc0de05") // like limCaller, then reverts
 
+	limProxyCall = common.HexToAddress("0xc0de06") // CALLs the system contract with its calldata
+
 	victimKey, _   = crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
 	saviorKey, _   = crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
 	thiefKey, _    = crypto.HexToECDSA("45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8")
@@ -104,7 +106,11 @@ func limAlloc() types.GenesisAlloc {
 	proxy := program.New().Op(vm.CALLDATASIZE).Push(0).Push(0).Op(vm.CALLDATACOPY)
 	proxy.Push(0).Push(0).Op(vm.CALLDATASIZE).Push(0).Push(limSystem).Op(vm.GAS, vm.DELEGATECALL).Push(0).Op(vm.SSTORE)
 
+	forward := program.New().Op(vm.CALLDATASIZE).Push(0).Push(0).Op(vm.CALLDATACOPY)
+	forward.Push(0).Push(0).Op(vm.CALLDATASIZE).Push(0).Push(0).Push(limSystem).Op(vm.GAS, vm.CALL).Push(0).Op(vm.SSTORE)
+
 	return types.GenesisAlloc{
+		limProxyCall: {Nonce: 1, Code: forward.Bytes()},
 		limSystem: {Nonce: 1, Code: accountsecurity.Code, Storage: map[common.Hash]common.Hash{
 			accountsecurity.SaviorSlot(victim):   common.BytesToHash(savior[:]),
 			accountsecurity.GuardianSlot(victim): common.BytesToHash(guardian[:]),
@@ -126,8 +132,6 @@ type limEnv struct {
 	cfg *params.ChainConfig
 	db  *state.StateDB
 	now uint64
-
-	precompiles vm.PrecompiledContracts // replaces those of the fork if set
 }
 
 func newLimEnv(t *testing.T) *limEnv {
@@ -188,9 +192,6 @@ func (e *limEnv) try(key *ecdsa.PrivateKey, tx limTx) (*ExecutionResult, error) 
 		CostPerStateByte: params.CostPerStateByte,
 	}
 	evm := vm.NewEVM(ctx, e.db, e.cfg, vm.Config{})
-	if e.precompiles != nil {
-		evm.SetPrecompiles(e.precompiles)
-	}
 	msg, err := TransactionToMessage(types.MustSignNewTx(key, signer, data), signer, ctx.BaseFee)
 	if err != nil {
 		e.t.Fatal(err)
@@ -250,15 +251,6 @@ func (e *limEnv) header() *accountsecurity.Header {
 }
 
 func (e *limEnv) balance(addr common.Address) *big.Int { return e.db.GetBalance(addr).ToBig() }
-
-// signedDeclaration declares the victim compromised with a signature by key.
-func (e *limEnv) signedDeclaration(key *ecdsa.PrivateKey) limTx {
-	sig, err := crypto.Sign(vm.DeclareCompromisedHash(e.cfg.ChainID, victim).Bytes(), key)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return e.system("declareCompromisedBySig(address,uint8,bytes32,bytes32)", victim, int(sig[64])+27, common.BytesToHash(sig[:32]), common.BytesToHash(sig[32:64]))
-}
 
 // delegate points the victim to code, in a transaction paid by the thief.
 func (e *limEnv) delegate(code common.Address) {
@@ -462,7 +454,7 @@ func TestLimitNeedsSavior(t *testing.T) {
 	// The hostage situation: the thief takes away the ability to pay fees.
 	e.ok(victimKey, e.system("setSpendingLimit(uint256,uint64)", 0, 1))
 	e.invalid(victimKey, limTx{to: &safe, gas: 40_000})
-	e.ok(thiefKey, e.signedDeclaration(victimKey)) // anyone can relay
+	e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
 	e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, ether(90_000)))
 }
 
@@ -512,28 +504,31 @@ func TestCompromiseAndSweep(t *testing.T) {
 	}
 }
 
-// TestDeclareBySignature covers a thief who keeps the allowance at zero, so that
-// the victim can't pay for a declaration.
-func TestDeclareBySignature(t *testing.T) {
-	e := newLimEnv(t)
-	e.setLimit(1000, limDay)
-	// Leave less than the fee of a declaration, at one gwei per gas.
-	rest := new(big.Int).SetUint64((params.LimitedSenderGas + params.TxGas + 50_000) * params.GWei)
-	e.ok(victimKey, limTx{to: &thief, value: rest.Sub(e.header().Available().ToBig(), rest), gas: 40_000})
-	e.invalid(victimKey, e.system("declareCompromised()"))
+// TestDeclareWithoutFees covers a thief who keeps the allowance at zero, so that
+// the victim can't pay for a declaration. The guardian pays for its own, and the
+// code of a delegated account can declare in a transaction paid by somebody else.
+func TestDeclareWithoutFees(t *testing.T) {
+	for _, sponsored := range []bool{false, true} {
+		e := newLimEnv(t)
+		e.setLimit(1000, limDay)
+		if sponsored {
+			e.delegate(limProxyCall)
+		}
+		// Leave less than the fee of a declaration, at one gwei per gas.
+		rest := new(big.Int).SetUint64((params.LimitedSenderGas + params.TxGas + 50_000) * params.GWei)
+		e.ok(victimKey, limTx{to: &thief, value: rest.Sub(e.header().Available().ToBig(), rest), gas: 40_000})
+		e.invalid(victimKey, e.system("declareCompromised()"))
 
-	e.fails(saviorKey, e.signedDeclaration(thiefKey), vm.ErrExecutionReverted)
-	e.ok(saviorKey, e.signedDeclaration(victimKey))
-	if !e.header().Compromised {
-		t.Fatal("not compromised")
+		if sponsored {
+			e.ok(saviorKey, limTx{to: &victim, data: pack("declareCompromised()")})
+		} else {
+			e.fails(thiefKey, e.system("declareCompromisedFor(address)", victim), vm.ErrExecutionReverted)
+			e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
+		}
+		if !e.header().Compromised {
+			t.Fatal("not compromised")
+		}
 	}
-	e.fails(saviorKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted) // replay
-
-	// The residual key of an EIP-7851 account has no say.
-	e = newLimEnv(t)
-	e.setLimit(1000, limDay)
-	e.db.SetCode(victim, types.AddressToEIP7851Delegation(limCaller), 0)
-	e.fails(saviorKey, e.signedDeclaration(victimKey), vm.ErrExecutionReverted)
 }
 
 // TestSystemContractContexts checks that the contract only acts for its direct
