@@ -369,22 +369,32 @@ func (c *securityCall) setRole(r securityRole) error {
 	if holder == (common.Address{}) && h.Limited {
 		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, scheduled, err := c.role(r, c.caller)
+	active, _, err := c.role(r, c.caller)
 	if err != nil {
 		return err
 	}
 	// A call in the name of an account doesn't show that its owner agrees. Many
 	// contracts holding ether for others make calls chosen by their users, and so
-	// does the code of delegated accounts for session keys. An account therefore
-	// only opts in with a transaction of its own to this contract, which needs its
-	// key, or while it is created, when it has no code yet. Accounts which disabled
-	// their key are excluded, as some never had one (EIP-7851).
-	if active == (common.Address{}) && !scheduled.Present && !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
+	// does the code of delegated accounts for session keys. Whoever names the
+	// savior and the guardian gets everything in the end, so this takes more:
+	//
+	//   - a transaction of the account to this contract, which needs its key, or
+	//   - its constructor, when it has no code yet, or
+	//   - its code, if it has no key to use instead and already has a holder of
+	//     this role, which it named in one of the two ways above.
+	//
+	// Accounts which disabled their key can't opt in, as some never had one
+	// (EIP-7851), but can replace what they registered before.
+	if !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
 		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
 			return err
 		}
-		if c.evm.StateDB.GetCodeSize(c.caller) != 0 || !c.evm.StateDB.IsNewContract(c.caller) {
-			return securityRevert("opt in by a transaction of the account or at creation")
+		code := c.evm.StateDB.GetCode(c.caller)
+		switch {
+		case len(code) == 0 && c.evm.StateDB.IsNewContract(c.caller):
+		case len(code) != 0 && !types.IsEIP7702Delegation(code) && active != (common.Address{}):
+		default:
+			return securityRevert("needs a transaction of the account, or its constructor")
 		}
 	}
 	// Naming the active address again cancels a scheduled replacement.

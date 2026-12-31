@@ -1389,10 +1389,33 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.Transaction {
 	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, pool.currentHead.Load(), pool.currentState, pool.pendingNonces)
 
-	// promote all promotable transactions
-	promoted := make([]*types.Transaction, 0, len(promotable))
+	// Promote all promotable transactions. Senders with a spending limit only get as many as their allowance pays the
+	// fees of, together with what is pending already.
+	var (
+		promoted = make([]*types.Transaction, 0, len(promotable))
+		left     = make(map[common.Address]*big.Int)
+		head     = pool.currentHead.Load()
+	)
 	for _, tx := range promotable {
 		from, _ := types.Sender(pool.signer, tx) // already validated
+		allowance, known := left[from]
+		if !known {
+			if limit := txpool.MaxFees(pool.currentState, from, head.Time); limit != nil {
+				allowance = limit.ToBig()
+				if list := pool.pending[from]; list != nil {
+					for _, pending := range list.Flatten() {
+						allowance.Sub(allowance, txpool.Fees(pending))
+					}
+				}
+			}
+			left[from] = allowance
+		}
+		if allowance != nil {
+			if allowance.Sub(allowance, txpool.Fees(tx)); allowance.Sign() < 0 {
+				dropped = append(dropped, tx.Hash())
+				continue
+			}
+		}
 		if pool.promoteTx(from, tx.Hash(), tx) {
 			promoted = append(promoted, tx)
 		}

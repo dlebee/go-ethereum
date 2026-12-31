@@ -1558,10 +1558,14 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 		}
 	}
 	// A scheduled change of a limit takes effect without any transaction, and
-	// can lower the allowance.
+	// can lower the allowance. Look for those which did since the old head.
 	if config.IsAccountLimits(newHead.Number, newHead.Time) {
 		for addr := range p.index {
-			if accountsecurity.DecodeHeader(p.state.GetState(accountsecurity.Address, accountsecurity.HeaderSlot(addr))).Pending {
+			if !accountsecurity.DecodeHeader(p.state.GetState(accountsecurity.Address, accountsecurity.HeaderSlot(addr))).Pending {
+				continue
+			}
+			at := accountsecurity.DecodePending(p.state.GetState(accountsecurity.Address, accountsecurity.PendingSlot(addr))).EffectiveAt
+			if at <= newHead.Time && (oldHead == nil || at > oldHead.Time) {
 				rechecks[addr] = struct{}{}
 			}
 		}

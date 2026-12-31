@@ -95,3 +95,38 @@ func TestAccountLimits(t *testing.T) {
 	check(0, 0)
 	add(0, gas, 1, core.ErrSpendingLimit)
 }
+
+// TestAccountLimitsPromotion checks that transactions arriving out of order are
+// not promoted beyond what the allowance pays the fees of.
+func TestAccountLimitsPromotion(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime, config.BogotaTime, config.AccountLimitsTime = new(uint64), new(uint64), new(uint64)
+	pool, key := setupPoolWithConfig(&config)
+	defer pool.Close()
+
+	const gas = 40000
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, from, big.NewInt(params.Ether))
+
+	var header accountsecurity.Header
+	header.SetLimit(&accountsecurity.Limit{Amount: *uint256.NewInt(3 * gas), Period: 86400}, 0)
+	pool.mu.Lock()
+	pool.currentState.SetNonce(accountsecurity.Address, 1, tracing.NonceChangeUnspecified)
+	pool.currentState.SetState(accountsecurity.Address, accountsecurity.HeaderSlot(from), header.Encode())
+	pool.mu.Unlock()
+
+	for nonce := uint64(1); nonce <= 40; nonce++ {
+		if err := pool.addRemoteSync(pricedTransaction(nonce, gas, big.NewInt(1), key)); err != nil {
+			t.Fatalf("nonce %d: %v", nonce, err)
+		}
+	}
+	if err := pool.addRemoteSync(pricedTransaction(0, gas, big.NewInt(1), key)); err != nil {
+		t.Fatal(err)
+	}
+	if pending, queued := pool.Stats(); pending != 3 || queued != 0 {
+		t.Fatalf("have %d pending and %d queued, want 3 and 0", pending, queued)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatal(err)
+	}
+}

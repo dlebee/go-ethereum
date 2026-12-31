@@ -274,13 +274,23 @@ func TestDelegatedAccountOptsInByTransaction(t *testing.T) {
 		}
 		e.ok(victimKey, e.system(sig, savior))
 	}
-	// Once opted in, the account acts through its code as before
-	e.now += accountsecurity.Delay
-	e.ok(thiefKey, via("setSpendingLimit(uint256,uint64)", ether(1), limDay))
+	// Nor can the wallet code redirect what the account has scheduled, or replace
+	// it later. The account has a key for that.
 	for _, sig := range roles {
-		e.ok(thiefKey, via(sig, thief))
+		e.fails(thiefKey, via(sig, thief), vm.ErrExecutionReverted)
 	}
-	e.ok(saviorKey, e.system("declareCompromisedFor(address)", victim))
+	e.now += accountsecurity.Delay
+	for _, sig := range roles {
+		e.fails(thiefKey, via(sig, thief), vm.ErrExecutionReverted)
+		e.ok(victimKey, e.system(sig, safe))
+		e.ok(victimKey, e.system(sig, savior))
+	}
+	// Everything else works through the code, also if somebody else pays
+	e.ok(thiefKey, via("setSpendingLimit(uint256,uint64)", ether(1), limDay))
+	e.ok(thiefKey, via("declareCompromised()"))
+	if !e.header().Compromised {
+		t.Fatal("not compromised")
+	}
 }
 
 // TestMissingSystemContract checks that calls don't appear to succeed on a chain
