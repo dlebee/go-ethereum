@@ -29,8 +29,8 @@ import (
 )
 
 // This file implements the native system contract holding the spending limit,
-// the compromised flag, the savior and the guardian of accounts, and the EVM-side hooks which
-// enforce them. The accounting rules live in core/accountsecurity.
+// the compromised flag, the savior and the guardian of accounts, and the EVM-side
+// hooks which enforce them. The accounting rules live in core/accountsecurity.
 
 func securitySelector(sig string) [4]byte {
 	return [4]byte(crypto.Keccak256([]byte(sig))[:4])
@@ -41,6 +41,8 @@ var (
 	selRemoveSpendingLimit = securitySelector("removeSpendingLimit()")
 	selSetSavior           = securitySelector("setCompromisedSavior(address)")
 	selSetGuardian         = securitySelector("setGuardian(address)")
+	selConfirmLimit        = securitySelector("confirmSpendingLimit(address,uint256,uint64,uint256)")
+	selLowerLimit          = securitySelector("lowerSpendingLimit(address,uint256,uint64)")
 	selDeclare             = securitySelector("declareCompromised()")
 	selDeclareFor          = securitySelector("declareCompromisedFor(address)")
 	selSweep               = securitySelector("saviorSweep(address,address,uint256)")
@@ -172,16 +174,17 @@ type securityRole struct {
 	active, next func(common.Address) common.Hash // slots
 	event        common.Hash
 	approval     common.Hash // key in the transient storage of an account without a key
+	optional     bool        // whether an account with a limit can do without
 }
 
 var (
-	roleSavior   = securityRole{accountsecurity.SaviorSlot, accountsecurity.NextSaviorSlot, eventSavior, accountsecurity.SaviorApprovalSlot}
-	roleGuardian = securityRole{accountsecurity.GuardianSlot, accountsecurity.NextGuardianSlot, eventGuardian, accountsecurity.GuardianApprovalSlot}
+	roleSavior   = securityRole{accountsecurity.SaviorSlot, accountsecurity.NextSaviorSlot, eventSavior, accountsecurity.SaviorApprovalSlot, false}
+	roleGuardian = securityRole{accountsecurity.GuardianSlot, accountsecurity.NextGuardianSlot, eventGuardian, accountsecurity.GuardianApprovalSlot, true}
 )
 
 // role returns the active holder of a role and the change scheduled for it,
-// treating a matured change as applied. A change of the savior does not mature
-// once compromised, since the declaration resolves and clears it.
+// treating a matured change as applied. No change matures once compromised,
+// since the declaration resolves and clears what was scheduled.
 func (c *securityCall) role(r securityRole, account common.Address) (common.Address, accountsecurity.PendingSavior, error) {
 	raw, err := c.load(r.active(account))
 	if err != nil {
@@ -243,6 +246,10 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 		words, mutating, fn = 1, true, func() ([]byte, error) { return nil, c.setRole(roleSavior) }
 	case selSetGuardian:
 		words, mutating, fn = 1, true, func() ([]byte, error) { return nil, c.setRole(roleGuardian) }
+	case selConfirmLimit:
+		words, mutating, fn = 4, true, func() ([]byte, error) { return nil, c.confirmLimit() }
+	case selLowerLimit:
+		words, mutating, fn = 3, true, func() ([]byte, error) { return nil, c.lowerLimit() }
 	case selDeclare:
 		words, mutating, fn = 0, true, func() ([]byte, error) { return nil, c.declare(c.caller) }
 	case selDeclareFor:
@@ -277,14 +284,29 @@ func (c *securityCall) run(input []byte, value *uint256.Int) ([]byte, error) {
 }
 
 func (c *securityCall) setSpendingLimit() ([]byte, error) {
-	amount, period := c.word(0), c.word(1)
+	limit, err := c.limit(0)
+	if err != nil {
+		return nil, err
+	}
+	return nil, c.changeLimit(limit)
+}
+
+// limit decodes a limit from two arguments, starting at the given one.
+func (c *securityCall) limit(i int) (*accountsecurity.Limit, error) {
+	amount, period := c.word(i), c.word(i+1)
+	// An account with a limit of zero couldn't pay for any transaction, so a
+	// thief could set one to hold the funds hostage. The limit is turned off by
+	// removing it, which takes the delay.
+	if amount.IsZero() {
+		return nil, securityRevert("limit of zero")
+	}
 	if amount.Gt(accountsecurity.MaxLimit) {
 		return nil, securityRevert("limit too large")
 	}
 	if period.IsZero() || !period.IsUint64() || period.Uint64() > 1<<32-1 {
 		return nil, securityRevert("invalid period")
 	}
-	return nil, c.changeLimit(&accountsecurity.Limit{Amount: *amount, Period: uint32(period.Uint64())})
+	return &accountsecurity.Limit{Amount: *amount, Period: uint32(period.Uint64())}, nil
 }
 
 // changeLimit applies a strengthening at once, dropping any scheduled weakening
@@ -298,19 +320,19 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 		return securityRevert("account compromised")
 	}
 	// A limited account always has a savior. Limits can be tightened at once, so
-	// a thief could otherwise set one of zero to hold the funds hostage, as the
-	// account could no longer pay for any transaction. It always has a guardian
-	// too, since a thief can disable the key the owner would declare with.
+	// a thief could otherwise set a tiny one to hold the funds hostage, as the
+	// account could no longer pay for any transaction. It can do without a
+	// guardian, but one named by a thief could raise the limit at once.
 	if limit != nil && !h.Limited {
 		for _, r := range []struct {
 			role    securityRole
 			missing securityRevert
-		}{{roleSavior, "no active savior"}, {roleGuardian, "no active guardian"}} {
+		}{{roleSavior, "no active savior"}, {roleGuardian, ""}} {
 			active, next, err := c.role(r.role, c.caller)
 			if err != nil {
 				return err
 			}
-			if active == (common.Address{}) {
+			if active == (common.Address{}) && !r.role.optional {
 				return r.missing
 			}
 			// It could be by a thief who waits, so the owner has to cancel it first.
@@ -340,6 +362,11 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 	if err := c.store(accountsecurity.HeaderSlot(c.caller), h.Encode()); err != nil {
 		return err
 	}
+	return c.logLimit(c.caller, limit, effective)
+}
+
+// logLimit reports a new limit, or its removal, and when it takes effect.
+func (c *securityCall) logLimit(account common.Address, limit *accountsecurity.Limit, effective uint64) error {
 	// A removal is reported as a zero period, which can't be configured.
 	var data []byte
 	if limit != nil {
@@ -348,7 +375,7 @@ func (c *securityCall) changeLimit(limit *accountsecurity.Limit) error {
 	} else {
 		data = make([]byte, 64)
 	}
-	return c.log(append(data, word(effective)...), eventLimit, common.BytesToHash(c.caller[:]))
+	return c.log(append(data, word(effective)...), eventLimit, common.BytesToHash(account[:]))
 }
 
 // setRole schedules a change of the savior or the guardian.
@@ -367,12 +394,30 @@ func (c *securityCall) setRole(r securityRole) error {
 	if h.Compromised {
 		return securityRevert("account compromised")
 	}
-	if holder == (common.Address{}) && h.Limited {
-		return securityRevert("spending limit needs a savior and a guardian")
-	}
 	active, scheduled, err := c.role(r, c.caller)
 	if err != nil {
 		return err
+	}
+	// A savior can be replaced, but not removed. Only the guardian is optional.
+	// Without an active savior, the zero address still cancels a scheduled one.
+	if holder == (common.Address{}) && !r.optional && active != (common.Address{}) {
+		return securityRevert("savior can't be removed")
+	}
+	// The savior takes the funds of a compromised account, and the guardian can
+	// declare it compromised. One address in both roles could do it all alone,
+	// so they differ, also from what is scheduled for the other role.
+	if holder != (common.Address{}) {
+		other := roleGuardian
+		if r.optional {
+			other = roleSavior
+		}
+		otherActive, otherNext, err := c.role(other, c.caller)
+		if err != nil {
+			return err
+		}
+		if holder == otherActive || (otherNext.Present && holder == otherNext.Savior) {
+			return securityRevert("address is the savior or the guardian already")
+		}
 	}
 	// A call in the name of an account doesn't show that its owner agrees. Many
 	// contracts holding ether for others make calls chosen by their users, and so
@@ -421,8 +466,98 @@ func (c *securityCall) setRole(r securityRole) error {
 	return c.log(word(effective), r.event, common.BytesToHash(c.caller[:]), common.BytesToHash(holder[:]))
 }
 
+// guarded loads the account in the first argument, for a call by its guardian.
+func (c *securityCall) guarded() (common.Address, accountsecurity.Header, error) {
+	account, err := c.address(0)
+	if err != nil {
+		return common.Address{}, accountsecurity.Header{}, err
+	}
+	guardian, _, err := c.role(roleGuardian, account)
+	if err != nil {
+		return common.Address{}, accountsecurity.Header{}, err
+	}
+	if guardian == (common.Address{}) || guardian != c.caller {
+		return common.Address{}, accountsecurity.Header{}, securityRevert("caller is not the guardian")
+	}
+	h, err := c.header(account)
+	if err != nil {
+		return common.Address{}, accountsecurity.Header{}, err
+	}
+	if h.Compromised {
+		return common.Address{}, accountsecurity.Header{}, securityRevert("account compromised")
+	}
+	return account, h, nil
+}
+
+// lowerLimit is a strengthening by the guardian. Like one by the account, it
+// applies at once and drops a scheduled change of the limit.
+func (c *securityCall) lowerLimit() error {
+	account, h, err := c.guarded()
+	if err != nil {
+		return err
+	}
+	limit, err := c.limit(1)
+	if err != nil {
+		return err
+	}
+	if !h.Limited || !limit.StrongerOrEqual(&h.Limit) {
+		return securityRevert("not a lower limit")
+	}
+	h.Pending = false
+	h.SetLimit(limit, c.now)
+	if err := c.store(accountsecurity.HeaderSlot(account), h.Encode()); err != nil {
+		return err
+	}
+	return c.logLimit(account, limit, c.now)
+}
+
+// The delay protects an account from whoever took over its key or its code. A
+// guardian who agrees to a higher limit makes it unnecessary. It can't start a
+// change, and has to name the one it agrees to and when that is due. Nobody can
+// thus replace the change in the meantime, or use the confirmation for a later
+// one.
+//
+// Everything else always takes the delay: the removal of the limit, and a new
+// savior or guardian. Whoever took over the guardian could otherwise name a
+// savior of its own, or end the protection.
+
+// confirmLimit applies the scheduled limit at once.
+func (c *securityCall) confirmLimit() error {
+	account, h, err := c.guarded()
+	if err != nil {
+		return err
+	}
+	if !h.Pending {
+		return securityRevert("change not scheduled")
+	}
+	raw, err := c.load(accountsecurity.PendingSlot(account))
+	if err != nil {
+		return err
+	}
+	var (
+		pending   = accountsecurity.DecodePending(raw)
+		scheduled = pending.Limit
+	)
+	if scheduled == nil {
+		return securityRevert("removal can't be confirmed")
+	}
+	if !c.word(1).Eq(&scheduled.Amount) || !c.word(2).Eq(uint256.NewInt(uint64(scheduled.Period))) || !c.word(3).Eq(uint256.NewInt(pending.EffectiveAt)) {
+		return securityRevert("change not scheduled")
+	}
+	h.Pending = false
+	h.SetLimit(scheduled, c.now)
+	if err := c.store(accountsecurity.HeaderSlot(account), h.Encode()); err != nil {
+		return err
+	}
+	return c.logLimit(account, scheduled, c.now)
+}
+
 // declareFor is the declaration by the guardian. It does not depend on the key
-// of the account, which a thief may have disabled or replaced.
+// of the account, which a thief may have disabled or replaced, nor on its nonce,
+// which a thief with the key can race.
+//
+// The guardian gains nothing from it, as the funds only go to the savior. The
+// savior gains everything, so it can never declare.
 func (c *securityCall) declareFor() ([]byte, error) {
 	account, err := c.address(0)
 	if err != nil {
@@ -432,7 +567,7 @@ func (c *securityCall) declareFor() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if guardian != c.caller {
+	if guardian == (common.Address{}) || guardian != c.caller {
 		return nil, securityRevert("caller is not the guardian")
 	}
 	return nil, c.declare(account)
@@ -460,6 +595,15 @@ func (c *securityCall) declare(account common.Address) error {
 		return err
 	}
 	if err := c.storeRole(roleSavior, account, savior, accountsecurity.PendingSavior{}); err != nil {
+		return err
+	}
+	// Nothing can be cancelled anymore, so a guardian that a thief has scheduled
+	// is dropped as well. It has no say here, but others may ask who it is.
+	guardian, _, err := c.role(roleGuardian, account)
+	if err != nil {
+		return err
+	}
+	if err := c.storeRole(roleGuardian, account, guardian, accountsecurity.PendingSavior{}); err != nil {
 		return err
 	}
 	return c.log(nil, eventCompromised, common.BytesToHash(account[:]), common.BytesToHash(savior[:]))

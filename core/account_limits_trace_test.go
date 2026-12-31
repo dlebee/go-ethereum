@@ -37,6 +37,7 @@ type limStep struct {
 	A      string `json:"a"` // first argument, hex
 	B      string `json:"b"` // second argument, hex
 	Caller string `json:"caller"`
+	Due    string `json:"due"`    // of the change to confirm
 	Fee    string `json:"fee"`    // prepaid by the victim, zero if sent by others
 	Refund string `json:"refund"` // returned for unused gas
 	Valid  bool   `json:"valid"`
@@ -80,6 +81,9 @@ func TestLimitTraces(t *testing.T) {
 			e.db.SetState(limSystem, accountsecurity.GuardianSlot(victim), common.Hash{})
 		}
 		e.delegate(limCaller)
+		if seed%4 == 3 {
+			e.ok(victimKey, e.system("setSpendingLimit(uint256,uint64)", ether(20), limDay))
+		}
 		// The model has no balances, so never let this one be what stops a transfer.
 		e.db.SetBalance(victim, new(uint256.Int).Lsh(uint256.NewInt(1), 100), tracing.BalanceChangeUnspecified)
 		trace := limTrace{Self: victim, Slots: slots(e)}
@@ -124,7 +128,17 @@ func TestLimitTraces(t *testing.T) {
 			} else if p := accountsecurity.DecodePendingSavior(slots(e)[5]); p.EffectiveAt > e.now {
 				due = p.EffectiveAt
 			}
-			switch rng.Intn(6) {
+			// Confirm a scheduled change while it is still waiting, every now and then
+			var waiting []int
+			if s := slots(e); accountsecurity.DecodeHeader(s[0]).Pending {
+				waiting = append(waiting, 30)
+			}
+			confirm := len(waiting) > 0 && rng.Intn(3) == 0
+			advance := rng.Intn(6)
+			if confirm {
+				advance = 3
+			}
+			switch advance {
 			case 0:
 				e.now = max(e.now, due-1+uint64(rng.Intn(3)))
 			case 1, 2:
@@ -133,12 +147,16 @@ func TestLimitTraces(t *testing.T) {
 				e.now += uint64(rng.Intn(20))
 			}
 			var (
-				step = limStep{Now: e.now, A: "0x0", B: "0x0", Caller: "0x0", Fee: "0x0", Refund: "0x0"}
+				step = limStep{Now: e.now, A: "0x0", B: "0x0", Caller: "0x0", Due: "0x0", Fee: "0x0", Refund: "0x0"}
 				key  = victimKey
 				tx   limTx
 				tip  = []int64{0, 0, 0, 1, 20}[rng.Intn(5)]
 			)
-			switch op := rng.Intn(29); {
+			op := rng.Intn(40)
+			if confirm {
+				op = waiting[rng.Intn(len(waiting))]
+			}
+			switch {
 			case op < 6:
 				v := amount()
 				step.Op, step.A, tx = "transfer", hex(v), limTx{to: &safe, value: v}
@@ -162,10 +180,48 @@ func TestLimitTraces(t *testing.T) {
 			case op == 28 && i > 10:
 				caller := guardian
 				key = guardianKey
-				if rng.Intn(2) == 0 {
+				switch rng.Intn(4) {
+				case 0:
 					key, caller = thiefKey, thief
+				case 1, 2:
+					key, caller = saviorKey, savior
 				}
 				step.Op, step.Caller, tx = "declare_for", hex(caller.Big()), e.system("declareCompromisedFor(address)", victim)
+			case op > 36:
+				// Mostly a tightening, by the guardian or others
+				a, p := amount(), period()
+				if l := e.header().Limit; rng.Intn(3) > 0 && l.Period > 0 {
+					a, p = new(big.Int).Div(l.Amount.ToBig(), big.NewInt(1+rng.Int63n(3))), big.NewInt(int64(l.Period))
+				}
+				caller := guardian
+				key = guardianKey
+				if rng.Intn(6) == 0 {
+					key, caller = thiefKey, thief
+				}
+				step.Op, step.Caller, step.A, step.B, tx = "lower_limit", hex(caller.Big()), hex(a), hex(p), e.system("lowerSpendingLimit(address,uint256,uint64)", victim, a, p)
+			case op > 28:
+				// Mostly by the guardian, and mostly for what is scheduled
+				caller := guardian
+				key = guardianKey
+				if rng.Intn(5) == 0 {
+					key, caller = thiefKey, thief
+				}
+				step.Caller = hex(caller.Big())
+				a, p := new(big.Int), new(big.Int)
+				pending := accountsecurity.DecodePending(slots(e)[1])
+				if l := pending.Limit; l != nil {
+					a, p = l.Amount.ToBig(), big.NewInt(int64(l.Period))
+				}
+				switch rng.Intn(15) {
+				case 0:
+					a = amount()
+				case 1:
+					p = period()
+				case 2:
+					pending.EffectiveAt++
+				}
+				due := new(big.Int).SetUint64(pending.EffectiveAt)
+				step.Op, step.A, step.B, step.Due, tx = "confirm_limit", hex(a), hex(p), hex(due), e.system(confirmLimit, victim, a, p, due)
 			default:
 				caller := savior
 				key = saviorKey

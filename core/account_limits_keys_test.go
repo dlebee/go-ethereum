@@ -113,10 +113,8 @@ func TestGuardian(t *testing.T) {
 		remove  = e.system("setGuardian(address)", common.Address{})
 		declare = e.system("declareCompromisedFor(address)", victim)
 	)
-	// A limit needs an active guardian, whose removal isn't scheduled.
-	e.db.SetState(limSystem, accountsecurity.GuardianSlot(victim), common.Hash{})
-	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
-	e.fails(victimKey, limit, vm.ErrExecutionReverted)
+	// A first limit is refused while a change of the guardian is scheduled.
+	e.withoutGuardian()
 	e.fails(guardianKey, declare, vm.ErrExecutionReverted)
 	e.fails(victimKey, e.system("setGuardian(address)", victim), vm.ErrExecutionReverted)
 	e.ok(victimKey, e.system("setGuardian(address)", guardian))
@@ -128,7 +126,7 @@ func TestGuardian(t *testing.T) {
 	e.fails(victimKey, limit, vm.ErrExecutionReverted)
 	e.ok(victimKey, e.system("setGuardian(address)", guardian))
 	e.ok(victimKey, limit)
-	e.fails(victimKey, remove, vm.ErrExecutionReverted)
+	e.ok(victimKey, remove) // it is optional, also with a limit
 
 	view := func(sig string) []byte { return e.ok(thiefKey, e.system(sig, victim)).ReturnData }
 	if got := view("guardianOf(address)"); common.BytesToAddress(got) != guardian {
@@ -288,18 +286,19 @@ func TestExistingContractOptsIn(t *testing.T) {
 	roles := []struct {
 		sig            string
 		approval, next common.Hash
+		holder         common.Address
 	}{
-		{"setCompromisedSavior(address)", accountsecurity.SaviorApprovalSlot, accountsecurity.NextSaviorSlot(wallet)},
-		{"setGuardian(address)", accountsecurity.GuardianApprovalSlot, accountsecurity.NextGuardianSlot(wallet)},
+		{"setCompromisedSavior(address)", accountsecurity.SaviorApprovalSlot, accountsecurity.NextSaviorSlot(wallet), savior},
+		{"setGuardian(address)", accountsecurity.GuardianApprovalSlot, accountsecurity.NextGuardianSlot(wallet), guardian},
 	}
 	for _, r := range roles {
 		// Nothing is approved in this transaction.
 		e.fails(thiefKey, via(r.sig, thief), vm.ErrExecutionReverted)
 		// Only the owner can make the wallet store an approval
 		e.fails(thiefKey, approved(r.approval, accountsecurity.Approval(thief), r.sig, thief), vm.ErrExecutionReverted)
-		e.fails(owner, approved(r.approval, common.BytesToHash(guardian[:]), r.sig, guardian), vm.ErrExecutionReverted) // lacks the mark
-		e.fails(owner, approved(r.approval, accountsecurity.Approval(guardian), r.sig, thief), vm.ErrExecutionReverted) // another address
-		e.ok(owner, approved(r.approval, accountsecurity.Approval(guardian), r.sig, guardian))
+		e.fails(owner, approved(r.approval, common.BytesToHash(r.holder[:]), r.sig, r.holder), vm.ErrExecutionReverted) // lacks the mark
+		e.fails(owner, approved(r.approval, accountsecurity.Approval(r.holder), r.sig, thief), vm.ErrExecutionReverted) // another address
+		e.ok(owner, approved(r.approval, accountsecurity.Approval(r.holder), r.sig, r.holder))
 		scheduled := e.db.GetState(limSystem, r.next)
 		if scheduled == (common.Hash{}) {
 			t.Fatalf("%s: nothing scheduled", r.sig)
@@ -307,7 +306,7 @@ func TestExistingContractOptsIn(t *testing.T) {
 		// The approval is gone with the transaction, so nobody can repeat the call
 		// to postpone the change, or use it for anything else.
 		e.now += 1000
-		e.fails(thiefKey, via(r.sig, guardian), vm.ErrExecutionReverted)
+		e.fails(thiefKey, via(r.sig, r.holder), vm.ErrExecutionReverted)
 		if e.db.GetState(limSystem, r.next) != scheduled {
 			t.Fatalf("%s: schedule changed", r.sig)
 		}
@@ -319,18 +318,16 @@ func TestExistingContractOptsIn(t *testing.T) {
 	for _, r := range roles {
 		e.fails(thiefKey, via(r.sig, thief), vm.ErrExecutionReverted)
 	}
-	// So does a removal once there is no limit. The zero address must not match a
-	// key that was never written.
-	e.ok(thiefKey, via("removeSpendingLimit()"))
-	now, db := e.now, e.db.Copy()
-	e.now += accountsecurity.Delay
-	for _, r := range roles {
-		e.fails(thiefKey, via(r.sig, common.Address{}), vm.ErrExecutionReverted)
-		e.ok(owner, approved(r.approval, accountsecurity.Approval(common.Address{}), r.sig, common.Address{}))
-	}
-	e.now, e.db = now, db
+	// So does the removal of the guardian. The zero address must not match a key
+	// that was never written. The savior can't be removed at all.
+	e.fails(thiefKey, via("setGuardian(address)", common.Address{}), vm.ErrExecutionReverted)
+	e.fails(owner, approved(accountsecurity.SaviorApprovalSlot, accountsecurity.Approval(common.Address{}), "setCompromisedSavior(address)", common.Address{}), vm.ErrExecutionReverted)
+	db := e.db.Copy()
+	e.ok(owner, approved(accountsecurity.GuardianApprovalSlot, accountsecurity.Approval(common.Address{}), "setGuardian(address)", common.Address{}))
+	e.db = db
 	e.ok(guardianKey, e.system("declareCompromisedFor(address)", wallet))
-	e.ok(guardianKey, e.system("saviorSweep(address,address,uint256)", wallet, safe, ether(100)))
+	e.fails(guardianKey, e.system("saviorSweep(address,address,uint256)", wallet, safe, ether(100)), vm.ErrExecutionReverted)
+	e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", wallet, safe, ether(100)))
 	if e.balance(wallet).Sign() != 0 {
 		t.Fatalf("%v left", e.balance(wallet))
 	}
@@ -391,12 +388,13 @@ func TestDelegatedAccountOptsInByTransaction(t *testing.T) {
 		return limTx{to: &victim, data: append(arg(limSystem, 0), pack(sig, args...)...)}
 	}
 	roles := []string{"setCompromisedSavior(address)", "setGuardian(address)"}
+	holder := map[string]common.Address{roles[0]: savior, roles[1]: guardian}
 	for _, sig := range roles {
 		// Neither a stranger nor the account itself gets through the wallet code
 		for _, key := range []*ecdsa.PrivateKey{thiefKey, victimKey} {
 			e.fails(key, via(sig, thief), vm.ErrExecutionReverted)
 		}
-		e.ok(victimKey, e.system(sig, savior))
+		e.ok(victimKey, e.system(sig, holder[sig]))
 	}
 	// Nor can the wallet code redirect what the account has scheduled, or replace
 	// it later. The account has a key for that.
@@ -407,7 +405,7 @@ func TestDelegatedAccountOptsInByTransaction(t *testing.T) {
 	for _, sig := range roles {
 		e.fails(thiefKey, via(sig, thief), vm.ErrExecutionReverted)
 		e.ok(victimKey, e.system(sig, safe))
-		e.ok(victimKey, e.system(sig, savior))
+		e.ok(victimKey, e.system(sig, holder[sig]))
 	}
 	// Everything else works through the code, also if somebody else pays
 	e.ok(thiefKey, via("setSpendingLimit(uint256,uint64)", ether(1), limDay))
@@ -445,15 +443,15 @@ func TestCancelByAnyCall(t *testing.T) {
 	}
 	for _, r := range []struct {
 		sig          string
-		active       common.Address
+		active, new  common.Address
 		slot, change common.Hash
 	}{
-		{"setCompromisedSavior(address)", savior, accountsecurity.SaviorSlot(victim), accountsecurity.NextSaviorSlot(victim)},
-		{"setGuardian(address)", guardian, accountsecurity.GuardianSlot(victim), accountsecurity.NextGuardianSlot(victim)},
+		{"setCompromisedSavior(address)", savior, thief, accountsecurity.SaviorSlot(victim), accountsecurity.NextSaviorSlot(victim)},
+		{"setGuardian(address)", guardian, safe, accountsecurity.GuardianSlot(victim), accountsecurity.NextGuardianSlot(victim)},
 	} {
 		// A thief with the key schedules a change, and somebody else pays for the
 		// cancellation through the code of the account.
-		e.ok(victimKey, e.system(r.sig, thief))
+		e.ok(victimKey, e.system(r.sig, r.new))
 		logs := len(e.db.Logs())
 		e.ok(guardianKey, call(victim, r.sig, r.active))
 		if e.db.GetState(limSystem, r.change) != (common.Hash{}) || len(e.db.Logs()) != logs+1 {
@@ -464,19 +462,19 @@ func TestCancelByAnyCall(t *testing.T) {
 		if len(e.db.Logs()) != logs+1 {
 			t.Errorf("%s: event without a change", r.sig)
 		}
-		e.fails(thiefKey, call(victim, r.sig, thief), vm.ErrExecutionReverted)
+		e.fails(thiefKey, call(victim, r.sig, r.new), vm.ErrExecutionReverted)
 		e.fails(thiefKey, call(victim, r.sig, common.Address{}), vm.ErrExecutionReverted)
 
 		// The first registration can be cancelled too, where nobody is active
 		e.db.SetState(limSystem, r.slot, common.Hash{})
 		e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
-		e.ok(victimKey, e.system(r.sig, thief))
+		e.ok(victimKey, e.system(r.sig, r.new))
 		e.ok(guardianKey, call(victim, r.sig, common.Address{}))
 		if e.db.GetState(limSystem, r.change) != (common.Hash{}) {
 			t.Fatalf("%s: first registration not cancelled", r.sig)
 		}
 		// A change that took effect can't be cancelled, it is the active one
-		e.ok(victimKey, e.system(r.sig, thief))
+		e.ok(victimKey, e.system(r.sig, r.new))
 		e.now += accountsecurity.Delay
 		e.fails(guardianKey, call(victim, r.sig, common.Address{}), vm.ErrExecutionReverted)
 		e.fails(guardianKey, call(victim, r.sig, r.active), vm.ErrExecutionReverted)
@@ -497,7 +495,7 @@ func TestCancelAndDisableKey(t *testing.T) {
 	e := newLimEnv(t)
 	e.setLimit(1000, limDay)
 	e.ok(victimKey, e.system("setCompromisedSavior(address)", thief))
-	e.ok(victimKey, e.system("setGuardian(address)", thief))
+	e.ok(victimKey, e.system("setGuardian(address)", safe))
 	e.ok(victimKey, e.system("removeSpendingLimit()"))
 	rest := new(big.Int).SetUint64(60_000 * params.GWei)
 	e.ok(victimKey, limTx{to: &thief, value: rest.Sub(e.header().Available().ToBig(), rest), gas: 40_000})

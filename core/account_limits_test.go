@@ -432,7 +432,7 @@ func TestLimitChanges(t *testing.T) {
 }
 
 // TestLimitNeedsSavior checks that no sequence of calls yields a limited account
-// without a savior, whose funds a thief could lock up with a limit of zero.
+// without a savior, whose funds a thief could lock up with a tiny limit.
 func TestLimitNeedsSavior(t *testing.T) {
 	var (
 		e      = newBareLimEnv(t)
@@ -442,17 +442,26 @@ func TestLimitNeedsSavior(t *testing.T) {
 	e.fails(victimKey, limit, vm.ErrExecutionReverted)
 	e.ok(victimKey, e.system("setCompromisedSavior(address)", savior))
 	e.fails(victimKey, limit, vm.ErrExecutionReverted)
-	e.now += accountsecurity.Delay
 
-	// Not while a removal is scheduled, only once it was cancelled.
+	// The zero address cancels the first savior, and can't remove an active one,
+	// with or without a limit.
 	e.ok(victimKey, remove)
+	if e.db.GetState(limSystem, accountsecurity.NextSaviorSlot(victim)) != (common.Hash{}) {
+		t.Fatal("first savior not cancelled")
+	}
+	e.ok(victimKey, e.system("setCompromisedSavior(address)", savior))
+	e.now += accountsecurity.Delay
+	e.fails(victimKey, remove, vm.ErrExecutionReverted)
+
+	// Not while a replacement is scheduled, only once it was cancelled.
+	e.ok(victimKey, e.system("setCompromisedSavior(address)", thief))
 	e.fails(victimKey, limit, vm.ErrExecutionReverted)
 	e.ok(victimKey, e.system("setCompromisedSavior(address)", savior))
 	e.ok(victimKey, limit)
 	e.fails(victimKey, remove, vm.ErrExecutionReverted)
 
 	// The hostage situation: the thief takes away the ability to pay fees.
-	e.ok(victimKey, e.system("setSpendingLimit(uint256,uint64)", 0, 1))
+	e.ok(victimKey, e.system("setSpendingLimit(uint256,uint64)", 1, 1))
 	e.invalid(victimKey, limTx{to: &safe, gas: 40_000})
 	e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
 	e.ok(saviorKey, e.system("saviorSweep(address,address,uint256)", victim, safe, ether(90_000)))
