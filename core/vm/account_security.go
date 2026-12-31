@@ -171,11 +171,12 @@ func (c *securityCall) header(account common.Address) (accountsecurity.Header, e
 type securityRole struct {
 	active, next func(common.Address) common.Hash // slots
 	event        common.Hash
+	approval     common.Hash // slot in the storage of an account without a key
 }
 
 var (
-	roleSavior   = securityRole{accountsecurity.SaviorSlot, accountsecurity.NextSaviorSlot, eventSavior}
-	roleGuardian = securityRole{accountsecurity.GuardianSlot, accountsecurity.NextGuardianSlot, eventGuardian}
+	roleSavior   = securityRole{accountsecurity.SaviorSlot, accountsecurity.NextSaviorSlot, eventSavior, accountsecurity.SaviorApprovalSlot}
+	roleGuardian = securityRole{accountsecurity.GuardianSlot, accountsecurity.NextGuardianSlot, eventGuardian, accountsecurity.GuardianApprovalSlot}
 )
 
 // role returns the active holder of a role and the change scheduled for it,
@@ -369,7 +370,7 @@ func (c *securityCall) setRole(r securityRole) error {
 	if holder == (common.Address{}) && h.Limited {
 		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, _, err := c.role(r, c.caller)
+	active, scheduled, err := c.role(r, c.caller)
 	if err != nil {
 		return err
 	}
@@ -379,23 +380,31 @@ func (c *securityCall) setRole(r securityRole) error {
 	// savior and the guardian gets everything in the end, so this takes more:
 	//
 	//   - a transaction of the account to this contract, which needs its key, or
-	//   - its constructor, when it has no code yet, or
-	//   - its code, if it has no key to use instead and already has a holder of
-	//     this role, which it named in one of the two ways above.
-	//
-	// Accounts which disabled their key can't opt in, as some never had one
-	// (EIP-7851), but can replace what they registered before.
+	//   - for an account without a key to use, the address in a fixed slot of its
+	//     own storage. Its users can choose its calls, but not what it stores.
 	if !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
 		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
 			return err
 		}
-		code := c.evm.StateDB.GetCode(c.caller)
-		switch {
-		case len(code) == 0 && c.evm.StateDB.IsNewContract(c.caller):
-		case len(code) != 0 && !types.IsEIP7702Delegation(code) && active != (common.Address{}):
-		default:
-			return securityRevert("needs a transaction of the account, or its constructor")
+		if types.IsEIP7702Delegation(c.evm.StateDB.GetCode(c.caller)) {
+			return securityRevert("needs a transaction of the account")
 		}
+		access := params.WarmStorageAccessAmsterdam
+		if _, warm := c.evm.StateDB.SlotInAccessList(c.caller, r.approval); !warm {
+			access = params.ColdStorageAccessAmsterdam
+		}
+		if err := c.use(access); err != nil {
+			return err
+		}
+		c.evm.StateDB.AddSlotToAccessList(c.caller, r.approval)
+		if c.evm.StateDB.GetState(c.caller, r.approval) != accountsecurity.Approval(holder) {
+			return securityRevert("not approved in the storage of the account")
+		}
+	}
+	// Scheduling the same address again changes nothing, so that repeating a
+	// call can't postpone it. Naming the active one always cancels.
+	if scheduled.Present && scheduled.Savior == holder && holder != active {
+		return nil
 	}
 	// Naming the active address again cancels a scheduled replacement.
 	var (

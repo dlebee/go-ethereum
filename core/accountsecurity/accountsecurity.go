@@ -35,6 +35,7 @@ import (
 	"encoding/binary"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 )
 
@@ -62,6 +63,12 @@ var (
 	// it other than the natively handled CALL and STATICCALL halts.
 	Code = []byte{0xfe}
 
+	// SaviorApprovalSlot and GuardianApprovalSlot are where an account without a
+	// key stores the address it agrees to, in its own storage. As for the slots
+	// of ERC-1967, no preimage of the keys is known.
+	SaviorApprovalSlot   = approvalSlot("accountsecurity.approval.savior")
+	GuardianApprovalSlot = approvalSlot("accountsecurity.approval.guardian")
+
 	// MaxLimit is the largest storable limit, 2^88-1 wei, about 309M ether.
 	MaxLimit = new(uint256.Int).Sub(new(uint256.Int).Lsh(uint256.NewInt(1), 88), uint256.NewInt(1))
 )
@@ -70,6 +77,19 @@ var (
 type State interface {
 	GetState(common.Address, common.Hash) common.Hash
 	SetState(common.Address, common.Hash, common.Hash) common.Hash
+}
+
+func approvalSlot(name string) common.Hash {
+	key := new(uint256.Int).SetBytes(crypto.Keccak256([]byte(name)))
+	return key.SubUint64(key, 1).Bytes32()
+}
+
+// Approval is the content of an approval slot for the given address. The first
+// byte tells the removal, with the zero address, from a slot never written.
+func Approval(holder common.Address) (value common.Hash) {
+	value[0] = 1
+	copy(value[12:], holder[:])
+	return value
 }
 
 func slot(addr common.Address, field byte) (key common.Hash) {

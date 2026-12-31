@@ -91,7 +91,10 @@ func TestThiefDisablesKey(t *testing.T) {
 		}
 	})
 	t.Run("guardian", func(t *testing.T) {
-		// Replacing the guardian comes too late, even in the first second.
+		// Replacing the guardian comes too late, even in the first second. The key
+		// is gone, so the wallet code of the thief approves it in the storage.
+		e.db.SetState(victim, accountsecurity.GuardianApprovalSlot, accountsecurity.Approval(thief))
+		e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
 		e.ok(thiefKey, limTx{to: &victim, data: append(arg(limSystem, 0), pack("setGuardian(address)", thief)...)})
 		e.now += accountsecurity.Delay - 1
 		e.ok(guardianKey, e.system("declareCompromisedFor(address)", victim))
@@ -155,7 +158,8 @@ func TestGuardian(t *testing.T) {
 
 // TestContractsCannotBeOptedIn covers contracts which make calls chosen by their
 // users while holding ether, such as the bridges of rollups. A stranger must not be
-// able to register a savior for them.
+// able to register a savior for them: the bridge makes the call, but never stores
+// an approval.
 func TestContractsCannotBeOptedIn(t *testing.T) {
 	// The bridge calls (address to, uint256 value, bytes data) for anyone.
 	p := program.New().Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(64).Push(0).Op(vm.CALLDATACOPY)
@@ -185,10 +189,12 @@ func TestContractsCannotBeOptedIn(t *testing.T) {
 }
 
 // TestContractOptsInWhenCreated checks that a contract can register its savior and
-// guardian from its constructor, and change them later.
+// guardian from its constructor, if it stores its approval of them.
 func TestContractOptsInWhenCreated(t *testing.T) {
 	e := newLimEnv(t)
 	init := program.New()
+	init.Sstore(accountsecurity.SaviorApprovalSlot.Big(), accountsecurity.Approval(savior).Big())
+	init.Sstore(accountsecurity.GuardianApprovalSlot.Big(), accountsecurity.Approval(guardian).Big())
 	for _, data := range [][]byte{pack("setCompromisedSavior(address)", savior), pack("setGuardian(address)", guardian)} {
 		init.Mstore(data, 0).Push(0).Push(0).Push(len(data)).Push(0).Push(0).Push(limSystem).Op(vm.GAS, vm.CALL, vm.POP)
 	}
@@ -208,8 +214,104 @@ func TestContractOptsInWhenCreated(t *testing.T) {
 	e.fails(thiefKey, limit, vm.ErrExecutionReverted)
 	e.now += accountsecurity.Delay
 	e.ok(thiefKey, limit)
-	e.ok(thiefKey, via("setGuardian(address)", safe))
+	e.fails(thiefKey, via("setGuardian(address)", safe), vm.ErrExecutionReverted) // not the approved address
 	e.ok(guardianKey, e.system("declareCompromisedFor(address)", wallet))
+
+	// A constructor which only makes the calls registers nothing.
+	init = program.New()
+	for _, data := range [][]byte{pack("setCompromisedSavior(address)", savior), pack("setGuardian(address)", guardian)} {
+		init.Mstore(data, 0).Push(0).Push(0).Push(len(data)).Push(0).Push(0).Push(limSystem).Op(vm.GAS, vm.CALL, vm.POP)
+	}
+	init.ReturnViaCodeCopy(code.Bytes())
+	wallet = crypto.CreateAddress(thief, e.db.GetNonce(thief))
+	e.ok(thiefKey, limTx{data: init.Bytes()})
+	for _, slot := range []common.Hash{accountsecurity.NextSaviorSlot(wallet), accountsecurity.NextGuardianSlot(wallet)} {
+		if e.db.GetState(limSystem, slot) != (common.Hash{}) {
+			t.Error("registered without an approval")
+		}
+	}
+}
+
+// TestExistingContractOptsIn covers a contract wallet deployed long ago. Anybody
+// can make it call any target, as with a session key, but only its owner can make
+// it write its storage, here by a delegate call to a library as a Safe allows.
+func TestExistingContractOptsIn(t *testing.T) {
+	var (
+		e       = newLimEnv(t)
+		wallet  = common.HexToAddress("0xc0de12")
+		library = common.HexToAddress("0xc0de13") // stores calldata word 1 at the key in word 0
+		owner   = saviorKey
+	)
+	forward := func(p *program.Program) { // calls (address to, uint256 value, bytes data)
+		p.Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(64).Push(0).Op(vm.CALLDATACOPY)
+		p.Push(0).Push(0).Push(64).Op(vm.CALLDATASIZE, vm.SUB).Push(0).Push(32).Op(vm.CALLDATALOAD).Push(0).Op(vm.CALLDATALOAD, vm.GAS, vm.CALL, vm.ISZERO)
+		p.Push(p.Size()+4).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Push(0).Push(0).Op(vm.REVERT)
+	}
+	scratch := program.New()
+	forward(scratch)
+	p := program.New().Op(vm.CALLER).Push(savior).Op(vm.EQ)
+	delegate := p.Size() + 3 + scratch.Size()
+	p.Push(delegate).Op(vm.JUMPI)
+	forward(p)
+	if p.Size() != delegate {
+		t.Fatalf("jump target %d, want %d", p.Size(), delegate)
+	}
+	// The owner delegate calls the address in the first word with the rest.
+	p.Op(vm.JUMPDEST).Push(32).Op(vm.CALLDATASIZE, vm.SUB).Push(32).Push(0).Op(vm.CALLDATACOPY)
+	p.Push(0).Push(0).Push(32).Op(vm.CALLDATASIZE, vm.SUB).Push(0).Push(0).Op(vm.CALLDATALOAD, vm.GAS, vm.DELEGATECALL, vm.ISZERO)
+	p.Push(p.Size()+4).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Push(0).Push(0).Op(vm.REVERT)
+
+	e.db.SetCode(wallet, p.Bytes(), 0)
+	e.db.SetCode(library, program.New().Push(32).Op(vm.CALLDATALOAD).Push(0).Op(vm.CALLDATALOAD, vm.SSTORE).Bytes(), 0)
+	e.db.AddBalance(wallet, uint256.MustFromBig(ether(100)), 0)
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+
+	via := func(sig string, args ...any) limTx {
+		return limTx{to: &wallet, data: append(arg(limSystem, 0), pack(sig, args...)...)}
+	}
+	store := func(key, value common.Hash) limTx {
+		return limTx{to: &wallet, data: append(arg(library), append(key.Bytes(), value.Bytes()...)...)}
+	}
+	roles := []struct {
+		sig            string
+		approval, next common.Hash
+	}{
+		{"setCompromisedSavior(address)", accountsecurity.SaviorApprovalSlot, accountsecurity.NextSaviorSlot(wallet)},
+		{"setGuardian(address)", accountsecurity.GuardianApprovalSlot, accountsecurity.NextGuardianSlot(wallet)},
+	}
+	for _, r := range roles {
+		// Nothing was approved. The zero address stands for a removal, and must not
+		// match a slot that was never written.
+		e.fails(thiefKey, via(r.sig, thief), vm.ErrExecutionReverted)
+		e.fails(thiefKey, via(r.sig, common.Address{}), vm.ErrExecutionReverted)
+		// Only the owner can make the wallet write the slot
+		e.fails(thiefKey, store(r.approval, accountsecurity.Approval(thief)), vm.ErrExecutionReverted)
+		e.ok(owner, store(r.approval, common.BytesToHash(guardian[:]))) // lacks the mark
+		e.fails(thiefKey, via(r.sig, guardian), vm.ErrExecutionReverted)
+		e.ok(owner, store(r.approval, accountsecurity.Approval(guardian)))
+		e.fails(thiefKey, via(r.sig, thief), vm.ErrExecutionReverted)
+		e.ok(thiefKey, via(r.sig, guardian)) // anybody may relay what was approved
+
+		// Repeating the call while the approval stands does not postpone it
+		before := e.db.GetState(limSystem, r.next)
+		e.now += 1000
+		e.ok(thiefKey, via(r.sig, guardian))
+		if after := e.db.GetState(limSystem, r.next); after != before || before == (common.Hash{}) {
+			t.Fatalf("%s: scheduled %x, then %x", r.sig, before, after)
+		}
+	}
+	e.now += accountsecurity.Delay
+	e.ok(thiefKey, via("setSpendingLimit(uint256,uint64)", ether(1), limDay))
+
+	// A replacement needs an approval as well
+	for _, r := range roles {
+		e.fails(thiefKey, via(r.sig, thief), vm.ErrExecutionReverted)
+	}
+	e.ok(guardianKey, e.system("declareCompromisedFor(address)", wallet))
+	e.ok(guardianKey, e.system("saviorSweep(address,address,uint256)", wallet, safe, ether(100)))
+	if e.balance(wallet).Sign() != 0 {
+		t.Fatalf("%v left", e.balance(wallet))
+	}
 }
 
 // TestLimitNeedsSettledRoles checks that an owner setting a limit learns about a
@@ -266,6 +368,11 @@ func TestDelegatedAccountOptsInByTransaction(t *testing.T) {
 	via := func(sig string, args ...any) limTx {
 		return limTx{to: &victim, data: append(arg(limSystem, 0), pack(sig, args...)...)}
 	}
+	// An approval in its storage doesn't count either, as it has a key
+	e.db.SetState(victim, accountsecurity.SaviorApprovalSlot, accountsecurity.Approval(thief))
+	e.db.SetState(victim, accountsecurity.GuardianApprovalSlot, accountsecurity.Approval(thief))
+	e.db.Finalise(e.cfg.Rules(common.Big1, true, e.now))
+
 	roles := []string{"setCompromisedSavior(address)", "setGuardian(address)"}
 	for _, sig := range roles {
 		// Neither a stranger nor the account itself gets through the wallet code
