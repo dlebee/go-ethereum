@@ -370,7 +370,7 @@ func (c *securityCall) setRole(r securityRole) error {
 	if holder == (common.Address{}) && h.Limited {
 		return securityRevert("spending limit needs a savior and a guardian")
 	}
-	active, _, err := c.role(r, c.caller)
+	active, scheduled, err := c.role(r, c.caller)
 	if err != nil {
 		return err
 	}
@@ -383,7 +383,10 @@ func (c *securityCall) setRole(r securityRole) error {
 	//   - for an account without a key to use, the address at a fixed key of its
 	//     own transient storage. Its users can choose its calls, but not what it
 	//     stores.
-	if !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
+	//
+	// Naming the active address again only cancels a scheduled change. It puts
+	// nobody new in charge, so any call of the account will do.
+	if holder != active && !(c.evm.depth == 0 && c.caller == c.evm.Origin) {
 		if err := c.use(params.WarmAccountAccessAmsterdam); err != nil {
 			return err
 		}
@@ -399,7 +402,6 @@ func (c *securityCall) setRole(r securityRole) error {
 			return securityRevert("not approved in the transient storage of the account")
 		}
 	}
-	// Naming the active address again cancels a scheduled replacement.
 	var (
 		next      accountsecurity.PendingSavior
 		effective = c.now
@@ -410,6 +412,11 @@ func (c *securityCall) setRole(r securityRole) error {
 	}
 	if err := c.storeRole(r, c.caller, active, next); err != nil {
 		return err
+	}
+	// Users of a contract that never opted in can make it call this as well. No
+	// event should suggest that it did.
+	if holder == active && !scheduled.Present {
+		return nil
 	}
 	return c.log(word(effective), r.event, common.BytesToHash(c.caller[:]), common.BytesToHash(holder[:]))
 }
